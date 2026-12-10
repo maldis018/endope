@@ -543,6 +543,8 @@ def main() -> None:
         sys.exit(f"could not start the phone relay: {error}")
     except RuntimeError as error:
         sys.exit(str(error))
+    except KeyboardInterrupt:
+        pass  # Ctrl+C in the terminal: quit quietly; cleanup runs below
     finally:
         relay.stop()
         pygame.quit()
