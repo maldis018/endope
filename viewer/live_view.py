@@ -1,4 +1,8 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["pygame>=2.6"]
+# ///
 """Live Suear endoscope viewer with roll correction, relayed through a phone.
 
 The phone joins the scope's Wi-Fi and runs ``suear_snap -F`` (see
@@ -24,7 +28,9 @@ Should work wherever pygame and adb run, but only Linux was tested.
 Naming conventions: snake_case for functions/variables, PascalCase for
 classes, UPPER_CASE for constants.
 
-Non-standard-library imports: pygame (run with ``uv run --with pygame``).
+Non-standard-library imports: pygame. The inline script metadata above lets
+``uv`` install it: run ``./viewer/live_view.py`` or
+``uv run viewer/live_view.py``.
 """
 
 from __future__ import annotations
