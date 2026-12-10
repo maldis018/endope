@@ -402,7 +402,9 @@ def render_frame(
     screen: pygame.Surface, frame: Frame, roll_filter: RollFilter, rotate: bool
 ) -> None:
     """Decode, rotate and draw one frame, scaled to fit the window."""
-    image = pygame.image.load(io.BytesIO(frame.jpeg), "frame.jpg")
+    # convert_alpha: rotate() pads the corners with transparency only when the
+    # surface has per-pixel alpha; otherwise it uses the top-left pixel colour.
+    image = pygame.image.load(io.BytesIO(frame.jpeg), "frame.jpg").convert_alpha()
     # With rotation on, scale by the frame's diagonal so it always fits and
     # doesn't pulse in size as it turns; otherwise fit its longest side.
     if rotate:
@@ -462,6 +464,9 @@ def run_window(mailbox: LatestFrame, status: Status, roll_filter: RollFilter) ->
     screen = pygame.display.set_mode(
         (DEFAULT_WINDOW_PIXELS, DEFAULT_WINDOW_PIXELS), pygame.RESIZABLE
     )
+    # Black until the first frame arrives (and after resizes, via render_frame).
+    screen.fill((0, 0, 0))
+    pygame.display.flip()
     clock = pygame.time.Clock()
     rotate, shown, window_start = True, 0, time.monotonic()
     first_drawn = False
