@@ -122,6 +122,7 @@ static int bind_udp(uint16_t port, uint16_t *bound)
  * byte 8 and the length cleared (an ack), so we do the same.
  */
 static int g_last_batt = -1, g_last_chg = -1, g_verbose;
+static FILE *g_info; /* battery/accel lines: stdout, or stderr when streaming */
 
 static void handle_status(int sfd)
 {
@@ -144,9 +145,9 @@ static void handle_status(int sfd)
     uint16_t v = get16(b + 13);
     int batt = v >> 1 & 0x7f, chg = v & 1;
     if (batt != g_last_batt || chg != g_last_chg) {
-        printf("battery %d%%%s (sensor %s, low-power-off %d, subtype %d)\n", batt,
+        fprintf(g_info, "battery %d%%%s (sensor %s, low-power-off %d, subtype %d)\n", batt,
                chg ? " charging" : "", (v >> 8 & 1) ? "ok" : "not ok", v >> 9, sub);
-        fflush(stdout);
+        fflush(g_info);
         g_last_batt = batt;
         g_last_chg = chg;
     }
@@ -166,7 +167,7 @@ static void print_accel(uint32_t v)
     if (v >> 19 & 1) y = -y;
     if (v >> 29 & 1) x = -x;
     double roll = atan2(y, z) * 180.0 / M_PI;
-    printf("accel x=%4d y=%4d z=%4d |a|=%5.1f roll(y,z)=%7.1f\n", x, y, z,
+    fprintf(g_info, "accel x=%4d y=%4d z=%4d |a|=%5.1f roll(y,z)=%7.1f\n", x, y, z,
            sqrt((double)x * x + y * y + z * z), roll);
     fflush(stdout);
 }
@@ -301,10 +302,11 @@ int main(int argc, char **argv)
 {
     const char *ip = "192.168.1.1";
     const char *prefix = "frame";
-    int want = 1, timeout_s = 15, opt, show_accel = 0, control_only = 0;
+    int want = 1, timeout_s = 15, opt, show_accel = 0, control_only = 0, stream = 0;
+    g_info = stdout;
     int led = -1, exp_auto = -1, exp_abs = -1;
     const char *param_set = NULL;
-    while ((opt = getopt(argc, argv, "i:n:o:t:avL:e:gp:")) != -1) {
+    while ((opt = getopt(argc, argv, "i:n:o:t:avSL:e:gp:")) != -1) {
         switch (opt) {
         case 'i': ip = optarg; break;
         case 'n': want = atoi(optarg); break;
@@ -312,6 +314,7 @@ int main(int argc, char **argv)
         case 't': timeout_s = atoi(optarg); break;
         case 'a': show_accel = 1; break;
         case 'v': g_verbose = 1; break;
+        case 'S': stream = 1; want = 0; timeout_s = 1 << 30; break;
         case 'L': led = atoi(optarg); control_only = 1; break;
         case 'e':
             if (sscanf(optarg, "%d,%d", &exp_auto, &exp_abs) != 2) { fprintf(stderr, "-e auto,abs\n"); return 2; }
@@ -321,7 +324,8 @@ int main(int argc, char **argv)
         case 'p': param_set = optarg; control_only = 1; break;
         default:
             fprintf(stderr,
-                    "usage: %s [-i ip] [-n frames] [-o prefix] [-t seconds] [-a]\n"
+                    "usage: %s [-i ip] [-n frames] [-o prefix] [-t seconds] [-a] [-v] [-S]\n"
+                    "       -S streams MJPEG to stdout (status lines go to stderr)\n"
                     "       %s -g                 read LED, exposure, image parameters\n"
                     "       %s -L 0..100          LED brightness (0 = off)\n"
                     "       %s -e auto,absolute   exposure\n"
@@ -330,6 +334,7 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    if (stream) g_info = stderr;
     srand(time(NULL));
     g_seq = rand() & 0xffff;
 
@@ -422,13 +427,20 @@ int main(int argc, char **argv)
             if (frags == count && flen > 4 && frame[0] == 0xFF && frame[1] == 0xD8) {
                 char name[512];
                 snprintf(name, sizeof name, "%s_%03d.jpg", prefix, saved);
-                FILE *f = fopen(name, "wb");
-                if (!f) { perror(name); break; }
-                fwrite(frame, 1, flen, f);
-                fclose(f);
-                fprintf(stderr, "saved %s: %d bytes, %d fragments, %dx%d, type %d\n",
-                        name, flen, frags, w, h, type);
-                saved++;
+                if (stream) {
+                    /* MJPEG on stdout: concatenated JPEGs, e.g. for ffplay -f mjpeg - */
+                    if (fwrite(frame, 1, flen, stdout) != (size_t)flen || fflush(stdout) != 0)
+                        break; /* viewer closed */
+                    saved++;
+                } else {
+                    FILE *f = fopen(name, "wb");
+                    if (!f) { perror(name); break; }
+                    fwrite(frame, 1, flen, f);
+                    fclose(f);
+                    fprintf(stderr, "saved %s: %d bytes, %d fragments, %dx%d, type %d\n",
+                            name, flen, frags, w, h, type);
+                    saved++;
+                }
             } else {
                 fprintf(stderr, "dropped frame %d: %d/%d fragments, starts %02x %02x\n",
                         fid, frags, count, flen ? frame[0] : 0, flen > 1 ? frame[1] : 0);
