@@ -96,6 +96,21 @@ All on port 10005.
 - Image parameters get `0x12` / set `0x13`: 40 bytes, ten i32 in this order: brightness, contrast, hue, saturation, sharpness, gamma, auto_white_balance, white_balance_temperature, backlight_compensation, gain.
 - Observed: both gets return status 2 (error) with no payload. That fits the app, which only issues them when devinfo flags bit 0 ("havecamera_control") is set; this scope's flags byte is 0. The Suear app never calls them.
 
+### Auto-exposure (observed)
+
+The sensor has fast auto-exposure with limited range. Test on 2026-12-09: frames recorded continuously while the LED was switched off for about 4 seconds, then on. Mean frame brightness (0 to 255):
+
+- LED off: 24.5 → 15.3 for 3 frames, then stepped up to 18.7 within about 0.2 s and stayed there. It compensated partly, probably hitting maximum exposure.
+- LED on: 18.9 → 28.5 (overshoot) → 26.9 → 24.8 within about 0.3 s.
+
+There is no exposure control on this scope (see above), so auto-exposure is all there is.
+
+## Hardware button
+
+The app supports a photo button (and video, zoom, freeze, mirror buttons) through status subtype 2: `pro_recv_handle2_V2` keeps 4-bit counters in payload bytes 5-6 and bumps `picnum` when the counter advances; `newcamera_wait` then sets `WifiCameraPic.picbutton`, and `I4seasonCameraNew` calls `takePhoto` when it is 1.
+
+Observed (2026-12-09, 40 s with several presses and a long hold): every status packet was subtype 1 with an unchanged payload, and the video flags byte stayed `0x01`. Partway through, video stopped for about 8 seconds and the camera restarted (status seq and frame ids reset to 0); the client recovered by re-sending open video. So this scope's button does not report presses over Wi-Fi; it is probably power only (inference, not yet checked against the Suear app).
+
 ## Accelerometer ("gyroscope")
 
 The app calls it a gyroscope, but on this scope it is a 3-axis accelerometer carried in every type-1 video header. When fragment flags (byte 5) bit 0 is set, the u32 at +6 packs it (decoded in `getangleyz`, inside `newcamera_wait` 0x12a9ac):
@@ -128,7 +143,7 @@ Software only. The app crops each JPEG square, optionally rotates it by the acce
 ## Open questions
 
 - Why the JPEG is 480x480 while the header says 640x480.
-- Whether the sensor has auto-exposure. With the LED off the image fell to about half brightness rather than being brightened back up, so either it has none or it maxed out.
+- Client bug: one frame was dropped as "14/13 fragments" starting `ff d8`, so a fragment was counted twice or carried over from a neighbouring frame. The viewer should key fragments by (frame id, index) instead of counting.
 - Battery jumped from 11% to 36% to 52% within minutes of plugging in, so the reading is probably voltage-based and unreliable while charging (inference).
 - Whether open video must be repeated as a keepalive. A 12-second run streamed about 17 fps without re-sending it; longer runs are untested.
 - About 6% of frames are dropped to missing fragments (11 of roughly 170 in 10 seconds), which looks like Wi-Fi loss.

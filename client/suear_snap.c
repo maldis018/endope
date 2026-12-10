@@ -121,7 +121,7 @@ static int bind_udp(uint16_t port, uint16_t *bound)
  * If request byte 8 is nonzero the app echoes the 12-byte header back with
  * byte 8 and the length cleared (an ack), so we do the same.
  */
-static int g_last_batt = -1, g_last_chg = -1;
+static int g_last_batt = -1, g_last_chg = -1, g_verbose;
 
 static void handle_status(int sfd)
 {
@@ -130,7 +130,7 @@ static void handle_status(int sfd)
     socklen_t fl = sizeof from;
     int n = recvfrom(sfd, b, sizeof b, 0, (struct sockaddr *)&from, &fl);
     static int dumped;
-    if (n > 0 && dumped < 3) { hexdump("status packet", b, n < 48 ? n : 48); dumped++; }
+    if (n > 0 && (g_verbose || dumped < 3)) { hexdump("status packet", b, n < 48 ? n : 48); dumped++; }
     if (n < 12 || get32(b) != CMD_MAGIC || get16(b + 6) != CMD_STATUS)
         return;
     if (b[8] != 0) {
@@ -304,13 +304,14 @@ int main(int argc, char **argv)
     int want = 1, timeout_s = 15, opt, show_accel = 0, control_only = 0;
     int led = -1, exp_auto = -1, exp_abs = -1;
     const char *param_set = NULL;
-    while ((opt = getopt(argc, argv, "i:n:o:t:aL:e:gp:")) != -1) {
+    while ((opt = getopt(argc, argv, "i:n:o:t:avL:e:gp:")) != -1) {
         switch (opt) {
         case 'i': ip = optarg; break;
         case 'n': want = atoi(optarg); break;
         case 'o': prefix = optarg; break;
         case 't': timeout_s = atoi(optarg); break;
         case 'a': show_accel = 1; break;
+        case 'v': g_verbose = 1; break;
         case 'L': led = atoi(optarg); control_only = 1; break;
         case 'e':
             if (sscanf(optarg, "%d,%d", &exp_auto, &exp_abs) != 2) { fprintf(stderr, "-e auto,abs\n"); return 2; }
@@ -391,6 +392,11 @@ int main(int argc, char **argv)
         int r = recvfrom(fd, pkt, sizeof pkt, 0, NULL, NULL);
         if (r < 0) { perror("recvfrom"); break; }
         if (dumped < 3) { hexdump("video packet head", pkt, r < 48 ? r : 48); dumped++; }
+        static int last_flags = -1;
+        if (g_verbose && r >= 16 && pkt[5] != last_flags) {
+            fprintf(stderr, "video flags byte 5: 0x%02x -> 0x%02x\n", last_flags & 0xff, pkt[5]);
+            last_flags = pkt[5];
+        }
         if (show_accel && r >= 16 && pkt[3] && (pkt[5] & 1))
             print_accel(get32(pkt + 6));
         if (r < 16) continue;
