@@ -310,12 +310,16 @@ class PhoneRelay:
         )
         # exec-out keeps the stream binary-clean but merges the remote
         # stderr into stdout, so the client's stderr goes to a log file.
+        # stdin must not be a terminal: if it is, adb gives the remote
+        # command a pty and the JPEG bytes never reach our pipe.
         self.video = subprocess.Popen(
             self.adb("exec-out", f"{REMOTE_BINARY} -F 2>{REMOTE_LOG}"),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
         )
         self.log_tail = subprocess.Popen(
-            self.adb("shell", f"tail -f {REMOTE_LOG}"),
+            self.adb("shell", "-T", f"tail -f {REMOTE_LOG}"),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             text=True,
         )

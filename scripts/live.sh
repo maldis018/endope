@@ -97,7 +97,7 @@ function cleanup() {
 # Called by: main.
 function follow_status_log() {
   adb -s "$serial" shell "true > $REMOTE_LOG"
-  adb -s "$serial" shell "tail -f $REMOTE_LOG" >&2 &
+  adb -s "$serial" shell -T "tail -f $REMOTE_LOG" </dev/null >&2 &
   tail_pid=$!
 }
 
@@ -107,7 +107,9 @@ function follow_status_log() {
 function stream_to_window() {
   # exec-out keeps the byte stream binary-clean (no tty translation), but
   # it merges the remote stderr into stdout, so stderr goes to a log file.
-  adb -s "$serial" exec-out "$REMOTE_BINARY -S 2>$REMOTE_LOG" \
+  # stdin must not be a terminal, or adb gives the remote command a pty
+  # and the video bytes never reach the pipe.
+  adb -s "$serial" exec-out "$REMOTE_BINARY -S 2>$REMOTE_LOG" </dev/null \
     | ffplay -hide_banner -loglevel error \
         -fflags nobuffer -flags low_delay -framedrop \
         -probesize 32 -analyzeduration 0 \
