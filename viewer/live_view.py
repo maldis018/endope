@@ -40,6 +40,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import struct
@@ -359,6 +360,28 @@ def read_status_forever(relay: PhoneRelay, status: Status) -> None:
             logger.info("%s", line.strip())
 
 
+def ensure_display_environment() -> None:
+    """Point SDL at the desktop session when the terminal has no display set.
+
+    Terminals started by a background service (for example T3 Code's) lack
+    WAYLAND_DISPLAY and DISPLAY, and SDL then silently renders off-screen.
+    If neither is set, use the first Wayland socket in XDG_RUNTIME_DIR.
+    """
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+        return
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime_dir:
+        return
+    sockets = sorted(
+        path.name
+        for path in Path(runtime_dir).glob("wayland-*")
+        if not path.name.endswith(".lock") and path.is_socket()
+    )
+    if sockets:
+        os.environ["WAYLAND_DISPLAY"] = sockets[0]
+        logger.info("no display set; using Wayland socket %s", sockets[0])
+
+
 def find_usb_device() -> str:
     """Return the serial of the first USB-attached adb device.
 
@@ -429,11 +452,19 @@ def handle_key(key: int, roll_filter: RollFilter, rotate: bool) -> bool | None:
 def run_window(mailbox: LatestFrame, status: Status, roll_filter: RollFilter) -> None:
     """Main UI loop: show the newest frame until the window is closed."""
     pygame.init()
+    driver = pygame.display.get_driver()
+    if driver in {"offscreen", "dummy", "evdev", "KMSDRM"}:
+        raise RuntimeError(
+            f"no desktop display available (SDL picked {driver!r}); "
+            "set WAYLAND_DISPLAY or DISPLAY"
+        )
+    logger.debug("SDL video driver: %s", driver)
     screen = pygame.display.set_mode(
         (DEFAULT_WINDOW_PIXELS, DEFAULT_WINDOW_PIXELS), pygame.RESIZABLE
     )
     clock = pygame.time.Clock()
     rotate, shown, window_start = True, 0, time.monotonic()
+    first_drawn = False
     while not mailbox.ended:
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -446,6 +477,9 @@ def run_window(mailbox: LatestFrame, status: Status, roll_filter: RollFilter) ->
             if frame.accel is not None:
                 roll_filter.update(frame.accel)
             render_frame(screen, frame, roll_filter, rotate)
+            if not first_drawn:
+                logger.info("first frame drawn (SDL driver %s)", pygame.display.get_driver())
+                first_drawn = True
             shown += 1
         elapsed_seconds = time.monotonic() - window_start
         if elapsed_seconds >= 1.0:
@@ -492,6 +526,7 @@ def main() -> None:
     except RuntimeError as error:
         sys.exit(str(error))
 
+    ensure_display_environment()
     relay = PhoneRelay(serial)
     mailbox, status = LatestFrame(), Status()
     roll_filter = RollFilter(*load_settings())
@@ -506,6 +541,8 @@ def main() -> None:
         run_window(mailbox, status, roll_filter)
     except (FileNotFoundError, subprocess.CalledProcessError) as error:
         sys.exit(f"could not start the phone relay: {error}")
+    except RuntimeError as error:
+        sys.exit(str(error))
     finally:
         relay.stop()
         pygame.quit()
