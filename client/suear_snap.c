@@ -306,7 +306,7 @@ int main(int argc, char **argv)
     g_info = stdout;
     int led = -1, exp_auto = -1, exp_abs = -1;
     const char *param_set = NULL;
-    while ((opt = getopt(argc, argv, "i:n:o:t:avSL:e:gp:")) != -1) {
+    while ((opt = getopt(argc, argv, "i:n:o:t:avSFL:e:gp:")) != -1) {
         switch (opt) {
         case 'i': ip = optarg; break;
         case 'n': want = atoi(optarg); break;
@@ -315,6 +315,7 @@ int main(int argc, char **argv)
         case 'a': show_accel = 1; break;
         case 'v': g_verbose = 1; break;
         case 'S': stream = 1; want = 0; timeout_s = 1 << 30; break;
+        case 'F': stream = 2; want = 0; timeout_s = 1 << 30; break;
         case 'L': led = atoi(optarg); control_only = 1; break;
         case 'e':
             if (sscanf(optarg, "%d,%d", &exp_auto, &exp_abs) != 2) { fprintf(stderr, "-e auto,abs\n"); return 2; }
@@ -325,7 +326,7 @@ int main(int argc, char **argv)
         default:
             fprintf(stderr,
                     "usage: %s [-i ip] [-n frames] [-o prefix] [-t seconds] [-a] [-v] [-S]\n"
-                    "       -S streams MJPEG to stdout (status lines go to stderr)\n"
+                    "       -S streams MJPEG to stdout, -F framed with accelerometer (status on stderr)\n"
                     "       %s -g                 read LED, exposure, image parameters\n"
                     "       %s -L 0..100          LED brightness (0 = off)\n"
                     "       %s -e auto,absolute   exposure\n"
@@ -428,7 +429,21 @@ int main(int argc, char **argv)
                 char name[512];
                 snprintf(name, sizeof name, "%s_%03d.jpg", prefix, saved);
                 if (stream) {
-                    /* MJPEG on stdout: concatenated JPEGs, e.g. for ffplay -f mjpeg - */
+                    /*
+                     * -S: MJPEG on stdout (concatenated JPEGs, e.g. for ffplay -f mjpeg -).
+                     * -F: each JPEG is preceded by a 16-byte header:
+                     *   "SUEF", u32 JPEG length, u32 raw accelerometer word from the
+                     *   last fragment (see print_accel), u8 flags (bit 0 = accel
+                     *   valid), 3 zero bytes. All little-endian.
+                     */
+                    if (stream == 2) {
+                        uint8_t fh[16] = {'S', 'U', 'E', 'F'};
+                        put32(fh + 4, flen);
+                        put32(fh + 8, get32(pkt + 6));
+                        fh[12] = pkt[5] & 1;
+                        if (fwrite(fh, 1, sizeof fh, stdout) != sizeof fh)
+                            break;
+                    }
                     if (fwrite(frame, 1, flen, stdout) != (size_t)flen || fflush(stdout) != 0)
                         break; /* viewer closed */
                     saved++;
