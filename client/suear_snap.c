@@ -5,10 +5,14 @@
  * (see docs/protocol.md). Builds on Linux and Android (NDK).
  *
  * Usage: suear_snap [-i 192.168.1.1] [-n frames] [-o prefix] [-t seconds]
+ *   -n 0 streams until the timeout. Battery level is printed to stdout
+ *   whenever it changes (status push on UDP 10007).
  */
 #include <arpa/inet.h>
 #include <errno.h>
+#include <math.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +27,13 @@
 #define PORT_VIDEO 10006 /* proOpenVideo, proChangePort, ... */
 #define CMD_DEVINFO 0x0001
 #define CMD_OPEN_VIDEO 0x0004
+#define CMD_STATUS 0x0009    /* pushed by the camera to PORT_STATUS */
+#define CMD_LED 0x000a
+#define CMD_EXPOSURE_GET 0x0010
+#define CMD_EXPOSURE_SET 0x0011
+#define CMD_PARAM_GET 0x0012
+#define CMD_PARAM_SET 0x0013
+#define PORT_STATUS 10007
 #define MAX_FRAME (2 * 1024 * 1024)
 
 static uint16_t g_seq;
@@ -101,6 +112,167 @@ static int bind_udp(uint16_t port, uint16_t *bound)
     return fd;
 }
 
+/*
+ * Status push from the camera, received on UDP 10007 by pro_recv_handle3
+ * (thread at 0x127d08). Command header with cmd 9; payload byte 0 is the
+ * subtype: 1 = status (0x12f9c0), 2 = status + button events (0x12fb48),
+ * 3 = device discovery. Payload bytes 1-2 are a u16:
+ *   bit 0 charging, bits 1-7 battery level, bit 8 sensor ok, bits 9+ low-power-off.
+ * If request byte 8 is nonzero the app echoes the 12-byte header back with
+ * byte 8 and the length cleared (an ack), so we do the same.
+ */
+static int g_last_batt = -1, g_last_chg = -1;
+
+static void handle_status(int sfd)
+{
+    uint8_t b[4096];
+    struct sockaddr_in from;
+    socklen_t fl = sizeof from;
+    int n = recvfrom(sfd, b, sizeof b, 0, (struct sockaddr *)&from, &fl);
+    static int dumped;
+    if (n > 0 && dumped < 3) { hexdump("status packet", b, n < 48 ? n : 48); dumped++; }
+    if (n < 12 || get32(b) != CMD_MAGIC || get16(b + 6) != CMD_STATUS)
+        return;
+    if (b[8] != 0) {
+        b[8] = 0;
+        put16(b + 10, 0);
+        sendto(sfd, b, 12, 0, (struct sockaddr *)&from, fl);
+    }
+    if (n < 15) return;
+    int sub = b[12];
+    if (sub != 1 && sub != 2) return;
+    uint16_t v = get16(b + 13);
+    int batt = v >> 1 & 0x7f, chg = v & 1;
+    if (batt != g_last_batt || chg != g_last_chg) {
+        printf("battery %d%%%s (sensor %s, low-power-off %d, subtype %d)\n", batt,
+               chg ? " charging" : "", (v >> 8 & 1) ? "ok" : "not ok", v >> 9, sub);
+        fflush(stdout);
+        g_last_batt = batt;
+        g_last_chg = chg;
+    }
+}
+
+/*
+ * Accelerometer packed into the u32 at video header +6 when flags bit 0 is
+ * set (decoded by getangleyz inside newcamera_wait, 0x12a9ac):
+ *   z = bits 0-8, z negative = bit 9; y = bits 10-18, sign bit 19;
+ *   x = bits 20-28, sign bit 29. About 64 counts per g, judging by samples.
+ * The app derives a roll angle from it and rotates the picture.
+ */
+static void print_accel(uint32_t v)
+{
+    int z = v & 0x1ff, y = v >> 10 & 0x1ff, x = v >> 20 & 0x1ff;
+    if (v >> 9 & 1) z = -z;
+    if (v >> 19 & 1) y = -y;
+    if (v >> 29 & 1) x = -x;
+    double roll = atan2(y, z) * 180.0 / M_PI;
+    printf("accel x=%4d y=%4d z=%4d |a|=%5.1f roll(y,z)=%7.1f\n", x, y, z,
+           sqrt((double)x * x + y * y + z * z), roll);
+    fflush(stdout);
+}
+
+/*
+ * LED (cmd 0x0a on 10005, cProLedSet 0x12ce80). 3-byte payload:
+ *   [0] low nibble = LED id (1 = camera LED), high nibble = op (0 get, 1 set)
+ *   [1] status: 0 off, 1 on, 2 blink, 3 breathe
+ *   [2] brightness value (the app only sends 100 or 0)
+ * The reply payload has the same 3-byte layout.
+ */
+static int led_cmd(const char *ip, uint8_t b0, uint8_t status, uint8_t value)
+{
+    uint8_t p[3] = {b0, status, value}, reply[4096];
+    int n = command(ip, PORT_INFO, CMD_LED, p, 3, 3, reply, 20);
+    if (n < 15) { fprintf(stderr, "led: no/short reply\n"); return -1; }
+    printf("led: status=%u value=%u (reply byte0 0x%02x, status byte %u)\n", reply[13], reply[14],
+           reply[12], reply[9]);
+    return reply[9] ? -1 : 0;
+}
+static int led_get(const char *ip) { return led_cmd(ip, 0x01, 0, 0); }
+static int led_set(const char *ip, int value)
+{
+    return led_cmd(ip, 0x11, value > 0 ? 1 : 0, value > 100 ? 100 : value);
+}
+
+/*
+ * Exposure (get 0x10 / set 0x11 on 10005). 12-byte struct, fields per the
+ * JNI wrapper (0x11fb50): i32 exposure_auto, i32 unknown (left unset by the
+ * app), i32 exposure_absolute.
+ */
+static int exposure_get(const char *ip, int32_t out[3])
+{
+    uint8_t reply[4096];
+    int n = command(ip, PORT_INFO, CMD_EXPOSURE_GET, NULL, 0, 0, reply, 5);
+    if (n < 0) { fprintf(stderr, "exposure get: no reply\n"); return -1; }
+    if (reply[9] || get16(reply + 10) != 12) {
+        fprintf(stderr, "exposure get: status %u, len %u\n", reply[9], get16(reply + 10));
+        hexdump("exposure reply", reply, n);
+        return -1;
+    }
+    int32_t v[3];
+    for (int i = 0; i < 3; i++) v[i] = (int32_t)get32(reply + 12 + 4 * i);
+    printf("exposure: auto=%d unknown=%d absolute=%d\n", v[0], v[1], v[2]);
+    if (out) memcpy(out, v, sizeof v);
+    return 0;
+}
+static int exposure_set(const char *ip, int a, int abs_value)
+{
+    uint8_t p[12] = {0}, reply[4096];
+    put32(p, a);
+    put32(p + 8, abs_value);
+    int n = command(ip, PORT_INFO, CMD_EXPOSURE_SET, p, 12, 0, reply, 5);
+    if (n < 0) { fprintf(stderr, "exposure set: no reply\n"); return -1; }
+    printf("exposure set: status %u\n", reply[9]);
+    return reply[9] ? -1 : 0;
+}
+
+/*
+ * Image parameters (get 0x12 / set 0x13 on 10005). 40 bytes: ten i32 in the
+ * order the JNI wrapper (0x1201ec) packs them.
+ */
+static const char *const k_params[10] = {
+    "brightness", "contrast", "hue", "saturation", "sharpness",
+    "gamma", "auto_white_balance", "white_balance_temperature", "backlight_compensation", "gain"};
+
+static int params_get(const char *ip, int32_t out[10])
+{
+    uint8_t reply[4096];
+    int n = command(ip, PORT_INFO, CMD_PARAM_GET, NULL, 0, 0, reply, 5);
+    if (n < 0) { fprintf(stderr, "parameter get: no reply\n"); return -1; }
+    if (reply[9] || get16(reply + 10) != 40) {
+        fprintf(stderr, "parameter get: status %u, len %u\n", reply[9], get16(reply + 10));
+        hexdump("parameter reply", reply, n);
+        return -1;
+    }
+    for (int i = 0; i < 10; i++) {
+        int32_t v = (int32_t)get32(reply + 12 + 4 * i);
+        printf("param %s=%d\n", k_params[i], v);
+        if (out) out[i] = v;
+    }
+    return 0;
+}
+static int params_set(const char *ip, const char *spec)
+{
+    int32_t v[10];
+    if (params_get(ip, v) < 0) return -1; /* start from current values */
+    char buf[256], *save = NULL;
+    snprintf(buf, sizeof buf, "%s", spec);
+    for (char *tok = strtok_r(buf, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        char *eq = strchr(tok, '=');
+        if (!eq) { fprintf(stderr, "bad parameter %s\n", tok); return -1; }
+        *eq = 0;
+        int i = 0;
+        while (i < 10 && strcmp(k_params[i], tok) != 0) i++;
+        if (i == 10) { fprintf(stderr, "unknown parameter %s\n", tok); return -1; }
+        v[i] = atoi(eq + 1);
+    }
+    uint8_t p[40], reply[4096];
+    for (int i = 0; i < 10; i++) put32(p + 4 * i, v[i]);
+    int n = command(ip, PORT_INFO, CMD_PARAM_SET, p, 40, 0, reply, 5);
+    if (n < 0) { fprintf(stderr, "parameter set: no reply\n"); return -1; }
+    printf("parameter set: status %u\n", reply[9]);
+    return reply[9] ? -1 : 0;
+}
+
 static int open_video(const char *ip, uint16_t pic_port, int have_aux, uint16_t aux_port)
 {
     uint8_t payload[8] = {0};
@@ -129,20 +301,45 @@ int main(int argc, char **argv)
 {
     const char *ip = "192.168.1.1";
     const char *prefix = "frame";
-    int want = 1, timeout_s = 15, opt;
-    while ((opt = getopt(argc, argv, "i:n:o:t:")) != -1) {
+    int want = 1, timeout_s = 15, opt, show_accel = 0, control_only = 0;
+    int led = -1, exp_auto = -1, exp_abs = -1;
+    const char *param_set = NULL;
+    while ((opt = getopt(argc, argv, "i:n:o:t:aL:e:gp:")) != -1) {
         switch (opt) {
         case 'i': ip = optarg; break;
         case 'n': want = atoi(optarg); break;
         case 'o': prefix = optarg; break;
         case 't': timeout_s = atoi(optarg); break;
+        case 'a': show_accel = 1; break;
+        case 'L': led = atoi(optarg); control_only = 1; break;
+        case 'e':
+            if (sscanf(optarg, "%d,%d", &exp_auto, &exp_abs) != 2) { fprintf(stderr, "-e auto,abs\n"); return 2; }
+            control_only = 1;
+            break;
+        case 'g': control_only = 1; break;
+        case 'p': param_set = optarg; control_only = 1; break;
         default:
-            fprintf(stderr, "usage: %s [-i ip] [-n frames] [-o prefix] [-t seconds]\n", argv[0]);
+            fprintf(stderr,
+                    "usage: %s [-i ip] [-n frames] [-o prefix] [-t seconds] [-a]\n"
+                    "       %s -g                 read LED, exposure, image parameters\n"
+                    "       %s -L 0..100          LED brightness (0 = off)\n"
+                    "       %s -e auto,absolute   exposure\n"
+                    "       %s -p name=value[,..] image parameter(s)\n",
+                    argv[0], argv[0], argv[0], argv[0], argv[0]);
             return 2;
         }
     }
     srand(time(NULL));
     g_seq = rand() & 0xffff;
+
+    if (control_only) {
+        int rc = 0;
+        if (led >= 0) rc |= led_set(ip, led);
+        if (exp_auto >= 0) rc |= exposure_set(ip, exp_auto, exp_abs);
+        if (param_set) rc |= params_set(ip, param_set);
+        rc |= led_get(ip) | exposure_get(ip, NULL) | params_get(ip, NULL);
+        return rc ? 1 : 0;
+    }
 
     /* 1. Device info (cmd 1 on 10005). Reply payload is 0x80 bytes. */
     uint8_t reply[4096];
@@ -162,31 +359,40 @@ int main(int argc, char **argv)
     int aux_fd = -1;
     if (have_aux && (aux_fd = bind_udp(0, &aux_port)) < 0) return 1;
     fprintf(stderr, "picture port %u%s\n", pic_port, have_aux ? " (+aux port)" : "");
+    uint16_t status_port = 0;
+    int status_fd = bind_udp(PORT_STATUS, &status_port);
+    if (status_fd < 0)
+        fprintf(stderr, "warning: can't bind status port %d, no battery info\n", PORT_STATUS);
 
     /* 3. Open video (cmd 4 on 10006). */
     if (open_video(ip, pic_port, have_aux, aux_port) < 0)
         fprintf(stderr, "open video reported an error; listening anyway\n");
 
-    /* 4. Reassemble fragments into JPEGs. */
-    struct timeval tv = {.tv_sec = 2, .tv_usec = 0};
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    /* 4. Reassemble fragments into JPEGs, and watch for status on 10007. */
     uint8_t *frame = malloc(MAX_FRAME);
     uint8_t pkt[4096];
     int flen = 0, frags = 0, cur_fid = -1, last_seq = -1, saved = 0, dumped = 0;
     time_t start = time(NULL);
+    struct pollfd pfd[2] = {{.fd = fd, .events = POLLIN}, {.fd = status_fd, .events = POLLIN}};
 
-    while (saved < want && time(NULL) - start < timeout_s) {
-        int r = recvfrom(fd, pkt, sizeof pkt, 0, NULL, NULL);
-        if (r < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                fprintf(stderr, "no video for 2s, re-sending open video\n");
-                open_video(ip, pic_port, have_aux, aux_port);
-                continue;
-            }
-            perror("recvfrom");
-            break;
+    /* want == 0: no frame limit, run until the timeout (useful for status). */
+    while ((want == 0 || saved < want) && time(NULL) - start < timeout_s) {
+        int pr = poll(pfd, status_fd >= 0 ? 2 : 1, 2000);
+        if (pr < 0) { perror("poll"); break; }
+        if (pr == 0) {
+            fprintf(stderr, "no video for 2s, re-sending open video\n");
+            open_video(ip, pic_port, have_aux, aux_port);
+            continue;
         }
+        if (status_fd >= 0 && (pfd[1].revents & POLLIN))
+            handle_status(status_fd);
+        if (!(pfd[0].revents & POLLIN))
+            continue;
+        int r = recvfrom(fd, pkt, sizeof pkt, 0, NULL, NULL);
+        if (r < 0) { perror("recvfrom"); break; }
         if (dumped < 3) { hexdump("video packet head", pkt, r < 48 ? r : 48); dumped++; }
+        if (show_accel && r >= 16 && pkt[3] && (pkt[5] & 1))
+            print_accel(get32(pkt + 6));
         if (r < 16) continue;
         int type = pkt[0];
         int hdr = type == 1 ? 16 : type == 6 ? 28 : -1;
@@ -229,6 +435,7 @@ int main(int argc, char **argv)
     free(frame);
     close(fd);
     if (aux_fd >= 0) close(aux_fd);
+    if (status_fd >= 0) close(status_fd);
     fprintf(stderr, "%d frame(s) saved\n", saved);
     return saved ? 0 : 1;
 }

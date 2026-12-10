@@ -65,6 +65,58 @@ Picture fragment header (`pic_handle_V1` / `pic_handle_V6`, both inside 0x126998
 
 Payload after the header is a slice of a JPEG. Concatenate the slices; on the last fragment, if the fragment count matches and the data starts with `FF D8`, it is one complete JPEG frame.
 
+## Status push (battery)
+
+The camera pushes status to UDP port 10007 on the client, handled by `pro_recv_handle3` (thread at 0x127d08). No request is needed; it arrives about every 4 seconds while video is open. It uses the command header with cmd `0x09`. If request byte 8 is nonzero, the app echoes the 12-byte header back with byte 8 and the length cleared (an ack); in practice byte 8 was 0.
+
+Payload byte 0 is a subtype:
+
+- 1: status (`pro_recv_handle2_V1`, 0x12f9c0)
+- 2: status plus button events (`pro_recv_handle2_V2`, 0x12fb48: picture/video button counters, zoom up/down, frozen, mirror)
+- 3: device discovery ("Found device at ...")
+
+For subtypes 1 and 2, payload bytes 1-2 are a u16:
+
+| Bits | Field |
+|---|---|
+| 0 | charging |
+| 1-7 | battery, 0 to 100 (the app's `CameraShowActivity` buckets it into 0/20/40/60/80/100 icons) |
+| 8 | sensor ok |
+| 9-15 | low-power-off |
+
+Observed: `ee ff ee ff 86 00 09 00 00 00 11 00 | 01 16 01 01 00 ...`, so subtype 1, u16 `0x0116`: battery 11%, not charging, sensor ok.
+
+## LED, exposure, image parameters
+
+All on port 10005.
+
+- LED, cmd `0x0a` (`cProLedSet` 0x12ce80, wrapped by `LedStatusSet`/`LedStatusGet`). 3-byte payload, length field 3: byte 0 low nibble = LED id (1 = camera LED), high nibble = op (0 get, 1 set); byte 1 = status (0 off, 1 on, 2 blink, 3 breathe, per `WifiCameraLedStatus`); byte 2 = brightness. The reply has the same layout. The Suear app only ever sends on/100 or off/0.
+  - Observed: get returns `status=1 value=100`. Set accepts any value and echoes it back, but frames at 100, 50, 20 and 5 had the same mean brightness (about 36/255) and looked identical; off dropped to about 20. So this scope's LED is on/off only. Blink/breathe untested.
+- Exposure get `0x10` / set `0x11`: 12 bytes, i32 `exposure_auto`, i32 unknown, i32 `exposure_absolute`.
+- Image parameters get `0x12` / set `0x13`: 40 bytes, ten i32 in this order: brightness, contrast, hue, saturation, sharpness, gamma, auto_white_balance, white_balance_temperature, backlight_compensation, gain.
+- Observed: both gets return status 2 (error) with no payload. That fits the app, which only issues them when devinfo flags bit 0 ("havecamera_control") is set; this scope's flags byte is 0. The Suear app never calls them.
+
+## Accelerometer ("gyroscope")
+
+The app calls it a gyroscope, but on this scope it is a 3-axis accelerometer carried in every type-1 video header. When fragment flags (byte 5) bit 0 is set, the u32 at +6 packs it (decoded in `getangleyz`, inside `newcamera_wait` 0x12a9ac):
+
+| Bits | Field |
+|---|---|
+| 0-8 | z magnitude |
+| 9 | z sign (1 = negative) |
+| 10-18 | y magnitude |
+| 19 | y sign |
+| 20-28 | x magnitude |
+| 29 | x sign |
+
+Observed at rest: x=-4, y=58, z=-31, magnitude about 66, steady across frames, so about 64 counts per g.
+
+Rotation test (2026-12-09, 30 s): during a full twist around the probe, x stayed between 7 and 12 while (y, z) went all the way round, and `atan2(y, z)` swept smoothly through 360 degrees. So **x runs along the probe**, `atan2(y, z)` is the roll angle to counter-rotate the image by, and x shows the tip tilting up or down (it ranged from -40 to +60 when tilted). The smooth sweep through every sign change confirms the sign bits mean negative. Magnitude stayed 55 to 80 while moving. The app (`I4seasonCameraNew`) turns this into an angle and rotates the frame with `rotateBitmap2(frame, angle)` when `hasg == 1`. Type-6 packets instead carry 12 bytes of 6-axis IMU data (`hasgyroscope_6axis`); this scope doesn't send type 6.
+
+## Circular view
+
+Software only. The app crops each JPEG square, optionally rotates it by the accelerometer angle, then applies `ImgUtil.toRoundBitmapMask` (`I4seasonCameraNew`, around the `showBitmap` call). The camera sends a plain rectangular JPEG.
+
 ## Observed (2026-12-09)
 
 - Devinfo reply payload (0x80 bytes) starts with `01`, then null-terminated strings: `YPC`, `BK7231U-XRH-X6` (a Beken BK7231U Wi-Fi SoC), `wifi disconnected`, `V10`, `BK7231U-XRH-Suear-1b0b`, then the MAC `44:73:07:27:a1:9f` near the end. Byte +0x7c bit 5 was not set, so open video carried only the picture port.
@@ -76,6 +128,9 @@ Payload after the header is a slice of a JPEG. Concatenate the slices; on the la
 ## Open questions
 
 - Why the JPEG is 480x480 while the header says 640x480.
-- Whether open video must be repeated as a keepalive (a 5-frame run didn't need it).
+- Whether the sensor has auto-exposure. With the LED off the image fell to about half brightness rather than being brightened back up, so either it has none or it maxed out.
+- Battery jumped from 11% to 36% to 52% within minutes of plugging in, so the reading is probably voltage-based and unreliable while charging (inference).
+- Whether open video must be repeated as a keepalive. A 12-second run streamed about 17 fps without re-sending it; longer runs are untested.
+- About 6% of frames are dropped to missing fragments (11 of roughly 170 in 10 seconds), which looks like Wi-Fi loss.
 - The meaning of type-6 extra bytes (the app has gyro/angle "rotation" features).
 - Whether the license exchange matters to the camera (it looks client-side only).
