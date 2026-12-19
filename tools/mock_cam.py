@@ -16,7 +16,9 @@ Usage:
     ./tools/suear_dump.py summary cap.sdump
 
 Options worth knowing:
-    --drop-every N    omit the middle fragment of every Nth frame
+    --drop-every N    omit one fragment of every Nth frame (the middle one, or
+                      with --drop-which last the last one, which the client
+                      can only notice when the next frame id arrives)
     --stop-after S    go silent S seconds after open video, to exercise the
                       client's re-send (a new open video resumes the stream,
                       as it did on the real scope; suear_snap -N never sends it)
@@ -181,6 +183,7 @@ class MockCamera:
         frame_bytes: int = 18000,
         fragment_bytes: int = 1400,
         drop_every: int = 0,
+        drop_which: str = "middle",
         stop_after: float | None = None,
         resume_after: float | None = None,
         max_frames: int | None = None,
@@ -197,6 +200,8 @@ class MockCamera:
             raise ValueError(f"fragment size must be 1 to {MAX_FRAGMENT_BYTES} bytes")
         if drop_every < 0:
             raise ValueError("drop-every must not be negative")
+        if drop_which not in ("middle", "last"):
+            raise ValueError("drop-which must be 'middle' or 'last'")
         if byte4 not in ("count", "last-count"):
             raise ValueError("byte4 must be 'count' or 'last-count'")
         if status_interval <= 0:
@@ -217,6 +222,7 @@ class MockCamera:
         self.frame_bytes = frame_bytes
         self.fragment_bytes = fragment_bytes
         self.drop_every = drop_every
+        self.drop_which = drop_which
         self.stop_after = stop_after
         self.resume_after = resume_after
         self.max_frames = max_frames
@@ -384,7 +390,11 @@ class MockCamera:
     def _send_frame(self, dest: tuple[str, int], frame_no: int) -> None:
         packets = self._fragments(frame_no)
         drop = self.drop_every and (frame_no + 1) % self.drop_every == 0
-        omitted = len(packets) // 2 if drop else -1
+        omitted = -1
+        if drop:
+            omitted = (
+                len(packets) // 2 if self.drop_which == "middle" else len(packets) - 1
+            )
         for index, packet in enumerate(packets):
             if index != omitted:
                 self._out.sendto(packet, dest)
@@ -548,6 +558,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="omit one fragment of every Nth frame",
     )
     parser.add_argument(
+        "--drop-which",
+        choices=("middle", "last"),
+        default="middle",
+        help="which fragment --drop-every omits (default: the middle one)",
+    )
+    parser.add_argument(
         "--stop-after",
         type=float,
         metavar="S",
@@ -603,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
             frame_bytes=args.frame_bytes,
             fragment_bytes=args.fragment_bytes,
             drop_every=args.drop_every,
+            drop_which=args.drop_which,
             stop_after=args.stop_after,
             resume_after=args.resume_after,
             max_frames=args.max_frames,

@@ -44,6 +44,16 @@ def reply_fields(reply: bytes) -> tuple[bytes, int, int, int, bytes]:
     return magic, seq, cmd, status, reply[12 : 12 + length]
 
 
+def receive_all(receiver: socket.socket) -> list[bytes]:
+    """Datagrams that arrive on a socket with a timeout, up to the first quiet moment."""
+    packets = []
+    while True:
+        try:
+            packets.append(receiver.recv(4096))
+        except TimeoutError:
+            return packets
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self) -> None:
         self.camera = mc.MockCamera(info_port=0, video_port=0)
@@ -189,14 +199,22 @@ class FrameTests(unittest.TestCase):
         dest = receiver.getsockname()
         for frame_no in (0, 1, 2):
             camera._send_frame(dest, frame_no)
-        seqs = []
-        while True:
-            try:
-                seqs.append(receiver.recv(4096)[1])
-            except TimeoutError:
-                break
+        seqs = [packet[1] for packet in receive_all(receiver)]
         self.assertEqual(seqs, [0, 1, 2, 3, 5, 6, 7, 8])  # frame 1 lost seq 4
         self.assertEqual((camera.frames_sent, camera.frames_dropped), (3, 1))
+
+    def test_drop_which_last_omits_the_last_fragment(self) -> None:
+        """With drop-which last the frame loses the fragment that carries the last flag."""
+        camera = self.make(
+            frame_bytes=4000, fragment_bytes=1400, drop_every=1, drop_which="last"
+        )
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(receiver.close)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(0.5)
+        camera._send_frame(receiver.getsockname(), 0)
+        flags = [packet[3] for packet in receive_all(receiver)]
+        self.assertEqual(flags, [0, 0])
 
     def test_rejected_settings(self) -> None:
         """Settings that cannot work are refused up front."""
@@ -204,6 +222,7 @@ class FrameTests(unittest.TestCase):
             "fps": {"fps": 0},
             "fragment too big for the client's buffer": {"fragment_bytes": 4090},
             "negative drop": {"drop_every": -1},
+            "bad drop-which": {"drop_which": "first"},
             "bad byte4": {"byte4": "index"},
             "status interval": {"status_interval": 0},
             "battery": {"battery": 101},
@@ -353,6 +372,22 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn(f"{len(s.complete_frames)} frame(s) saved", stderr)
         self.assertEqual(stderr.count("dropped frame"), camera.frames_dropped)
 
+    def test_progress_counts_frames_that_lose_their_last_fragment(self) -> None:
+        """A frame whose last fragment never arrives still counts as dropped in the -P line."""
+        camera = mc.MockCamera(fps=30, max_frames=36, drop_every=4, drop_which="last")
+        code, stderr, records = self.run_client(
+            camera, lambda _: camera.finished.is_set(), "-P", "1"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertNotIn(
+            "dropped frame", stderr
+        )  # the client never saw a last fragment to complain at
+        last = re.findall(r"progress: [\d.]+s, (\d+) frames, (\d+) dropped", stderr)[-1]
+        self.assertGreaterEqual(int(last[1]), 5)
+        self.assertEqual(
+            len(sd.summarize(records).dropped_frames), camera.frames_dropped
+        )
+
     def test_no_resend_logs_the_gap_and_stays_quiet(self) -> None:
         """With -N a 2.2 s outage logs its start and end, and open video is not sent again."""
         camera = mc.MockCamera(fps=30, max_frames=20, stop_after=0.2, resume_after=2.2)
@@ -361,6 +396,7 @@ class EndToEndTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, stderr)
         self.assertIn("video gap started", stderr)
+        self.assertIn("video gap ended", stderr)
         self.assertNotIn("re-sending open video", stderr)
         self.assertEqual(camera.open_video_requests, 1)
         self.assertEqual(sd.summarize(records).counts[(sd.CH_VIDEO, sd.DIR_SENT)], 1)
