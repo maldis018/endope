@@ -294,9 +294,16 @@ public class ScopeSession(
             closeAll()
         }
 
+        /**
+         * Runs [block] under the session lock only while this run is still the current one, so a run that was stopped
+         * or has failed never writes the session's state, battery or stats after the next run started.
+         */
+        private inline fun ifCurrent(block: () -> Unit) {
+            synchronized(lock) { if (current === this) block() }
+        }
+
         private fun fail(reason: String) {
-            synchronized(lock) {
-                if (current !== this) return
+            ifCurrent {
                 current = null
                 _state.value = SessionState.Failed(reason)
             }
@@ -305,9 +312,7 @@ public class ScopeSession(
 
         /** Sets the state to [to] when this run is still current and the state passes [from]. */
         private inline fun transition(from: (SessionState) -> Boolean, to: SessionState) {
-            synchronized(lock) {
-                if (current === this && from(_state.value)) _state.value = to
-            }
+            ifCurrent { if (from(_state.value)) _state.value = to }
         }
 
         /** Rethrows a receive failure as a network failure, unless this run's own close caused it. */
@@ -358,8 +363,7 @@ public class ScopeSession(
                 if (ack != null) socket.send(DatagramPacket(ack, ack.size, packet.socketAddress))
                 val battery = decodeStatus(buffer, packet.length) ?: continue
                 val now = System.nanoTime()
-                synchronized(lock) {
-                    if (current !== this) return
+                ifCurrent {
                     _battery.value = battery
                     _stats.update { it.copy(lastStatusAtNanos = now) }
                 }
@@ -416,10 +420,7 @@ public class ScopeSession(
         private fun publishRates() {
             val rate = fps.perSecond(System.nanoTime())
             val dropped = framesDropped
-            synchronized(lock) {
-                if (current !== this) return
-                _stats.update { it.copy(framesPerSecond = rate, framesDropped = dropped) }
-            }
+            ifCurrent { _stats.update { it.copy(framesPerSecond = rate, framesDropped = dropped) } }
         }
 
         /**
@@ -469,8 +470,8 @@ public class ScopeSession(
     }
 }
 
-/** Counts events in a sliding window. Thread-safe. */
-private class RateMeter(private val windowNanos: Long) {
+/** Counts events in a sliding window of [windowNanos]. Thread-safe. */
+internal class RateMeter(private val windowNanos: Long) {
     private val times = ArrayDeque<Long>()
 
     @Synchronized
