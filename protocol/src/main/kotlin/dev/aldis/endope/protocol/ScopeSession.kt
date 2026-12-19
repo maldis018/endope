@@ -242,8 +242,10 @@ public class ScopeSession(
         suspend fun execute() {
             try {
                 coroutineScope {
-                    // Blocking receives ignore cancellation but throw once their socket is closed.
-                    launch {
+                    // Blocking receives ignore cancellation but throw once their socket is closed. Undispatched, so the
+                    // closer is waiting before any socket exists: a coroutine cancelled before its first dispatch never
+                    // runs its body, which would leave the receivers blocked forever.
+                    launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
                             awaitCancellation()
                         } finally {
@@ -259,7 +261,10 @@ public class ScopeSession(
                     control(picture.localPort)
                 }
             } catch (e: IOException) {
-                fail("network unavailable: ${e.message ?: e::class.simpleName}")
+                // Stop and scope cancellation cancel the run job and close its sockets, so any socket call in flight
+                // throws. Only an error while the run job is still active means the network is gone. (A failing child
+                // cancels the inner scope, and with it the closer, but not the run job.)
+                if (!job.isCancelled) fail("network unavailable: ${e.message ?: e::class.simpleName}")
             }
         }
 
@@ -315,23 +320,12 @@ public class ScopeSession(
             ifCurrent { if (from(_state.value)) _state.value = to }
         }
 
-        /** Rethrows a receive failure as a network failure, unless this run's own close caused it. */
-        private suspend fun receiveFailed(e: IOException): Nothing {
-            currentCoroutineContext().ensureActive()
-            if (synchronized(sockets) { closed }) throw RunClosedException()
-            throw e
-        }
-
-        private suspend fun receivePictures(socket: DatagramSocket) {
+        private fun receivePictures(socket: DatagramSocket) {
             val buffer = ByteArray(MAX_DATAGRAM)
             val packet = DatagramPacket(buffer, buffer.size)
             while (true) {
                 packet.length = buffer.size
-                try {
-                    socket.receive(packet)
-                } catch (e: IOException) {
-                    receiveFailed(e)
-                }
+                socket.receive(packet)
                 val frame = assembler.accept(buffer, packet.length)
                 framesDropped = assembler.stats.dropped
                 if (frame == null) continue
@@ -349,16 +343,12 @@ public class ScopeSession(
             }
         }
 
-        private suspend fun receiveStatus(socket: DatagramSocket) {
+        private fun receiveStatus(socket: DatagramSocket) {
             val buffer = ByteArray(MAX_DATAGRAM)
             val packet = DatagramPacket(buffer, buffer.size)
             while (true) {
                 packet.length = buffer.size
-                try {
-                    socket.receive(packet)
-                } catch (e: IOException) {
-                    receiveFailed(e)
-                }
+                socket.receive(packet)
                 val ack = statusAck(buffer, packet.length)
                 if (ack != null) socket.send(DatagramPacket(ack, ack.size, packet.socketAddress))
                 val battery = decodeStatus(buffer, packet.length) ?: continue
