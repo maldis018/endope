@@ -2,3 +2,8 @@ apk/
 build/
 *.jpg
 __pycache__/
+.gradle/
+local.properties
+.kotlin/
+*.iml
+.idea/
