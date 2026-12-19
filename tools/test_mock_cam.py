@@ -363,11 +363,18 @@ class MainTests(unittest.TestCase):
         spare.bind(("127.0.0.1", 0))
         info_port = spare.getsockname()[1]
         spare.close()  # free again, so the camera can take it
-        with self.assertRaises(OSError):
+        try:
             mc.MockCamera(info_port=info_port, video_port=taken.getsockname()[1])
+        except OSError as exc:
+            # Keep the exception: its traceback holds the half-built camera, so
+            # a leaked socket would still be bound below.
+            failed = exc
+        else:
+            self.fail("the video port was taken, the camera should not start")
         again = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.addCleanup(again.close)
         again.bind(("127.0.0.1", info_port))  # raises if the failed camera leaked it
+        self.assertIsInstance(failed, OSError)
 
 
 def ports_free() -> str | None:
