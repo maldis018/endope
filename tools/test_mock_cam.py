@@ -329,14 +329,14 @@ class EndToEndTests(unittest.TestCase):
     def test_summary_matches_what_the_mock_sent(self) -> None:
         """Frames, dropped frames, fragments, status packets and acks in the dump equal what the mock sent."""
         camera = mc.MockCamera(
-            fps=30, max_frames=24, drop_every=4, status_interval=0.25, status_acks=True
+            fps=30, max_frames=36, drop_every=4, status_interval=0.25, status_acks=True
         )
         code, stderr, records = self.run_client(
-            camera, lambda _: camera.finished.is_set(), "-N"
+            camera, lambda _: camera.finished.is_set(), "-N", "-P", "1"
         )
         self.assertEqual(code, 0, stderr)
         s = sd.summarize(records)
-        self.assertEqual(camera.frames_dropped, 6)
+        self.assertEqual(camera.frames_dropped, 9)
         self.assertEqual(len(s.dropped_frames), camera.frames_dropped)
         self.assertEqual(
             len(s.complete_frames), camera.frames_sent - camera.frames_dropped
@@ -359,6 +359,9 @@ class EndToEndTests(unittest.TestCase):
             if r.direction == sd.DIR_SENT and r.channel in (sd.CH_INFO, sd.CH_VIDEO)
         }
         self.assertEqual(sent_cmd, {sd.CH_INFO: 0x01, sd.CH_VIDEO: 0x04})
+        # Frames the client logged as dropped show up in the -P line too.
+        last = re.findall(r"progress: [\d.]+s, (\d+) frames, (\d+) dropped", stderr)[-1]
+        self.assertGreaterEqual(int(last[1]), 5)
         # The client's own counts agree with the dump's.
         self.assertIn(f"{len(s.complete_frames)} frame(s) saved", stderr)
         self.assertEqual(stderr.count("dropped frame"), camera.frames_dropped)
