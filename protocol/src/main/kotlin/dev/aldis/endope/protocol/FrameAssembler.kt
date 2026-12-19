@@ -27,6 +27,12 @@ public class FrameAssembler(private val clock: () -> Long = System::nanoTime) {
     private var currentFrameId = NO_FRAME
     private var nextPacketSeq = 0
 
+    /**
+     * Id of the frame that ended most recently, completed or abandoned, or [NO_FRAME]. A fragment that
+     * carries it is a late, reordered or duplicate datagram of a frame already settled, and is ignored.
+     */
+    private var lastEndedFrameId = NO_FRAME
+
     /** True once the current frame has been counted as dropped; its remaining fragments are ignored. */
     private var discarding = false
 
@@ -41,12 +47,16 @@ public class FrameAssembler(private val clock: () -> Long = System::nanoTime) {
     /**
      * Feeds one picture datagram. Returns the frame this datagram completes, else null.
      *
-     * Datagrams that are not picture fragments, or a [length] that does not fit [data], are ignored.
+     * Datagrams that are not picture fragments, a [length] that does not fit [data], and stray fragments
+     * of the frame that ended just before the current one are ignored. Only the one most recent ended
+     * frame is remembered, so a fragment delayed by more than a frame is not recognized.
      */
     public fun accept(data: ByteArray, length: Int = data.size): Frame? {
         // decodeFragment clamps an oversized length to the array, but the copy below uses it as is.
         if (length > data.size) return null
         val header = decodeFragment(data, length) ?: return null
+
+        if (header.frameId == lastEndedFrameId) return null
 
         if (currentFrameId != NO_FRAME && header.frameId != currentFrameId) {
             // The previous frame never got its last fragment.
@@ -91,6 +101,7 @@ public class FrameAssembler(private val clock: () -> Long = System::nanoTime) {
      */
     public fun reset() {
         clearFrame()
+        lastEndedFrameId = NO_FRAME
     }
 
     private fun drop() {
@@ -101,6 +112,7 @@ public class FrameAssembler(private val clock: () -> Long = System::nanoTime) {
     }
 
     private fun clearFrame() {
+        if (currentFrameId != NO_FRAME) lastEndedFrameId = currentFrameId
         currentFrameId = NO_FRAME
         discarding = false
         size = 0

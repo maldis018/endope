@@ -250,6 +250,74 @@ class FrameAssemblerTest {
     }
 
     @Test
+    fun `a late copy of a completed frame's last fragment changes nothing`() {
+        val assembler = FrameAssembler()
+        assembler.accept(fragment(0, 1, start(1)))
+        assembler.accept(fragment(1, 1, body(2), last = true, count = 2))
+
+        assertNull(assembler.accept(fragment(1, 1, body(2), last = true, count = 2)))
+
+        assertEquals(AssemblerStats(completed = 1, dropped = 0, countMismatches = 0), assembler.stats)
+    }
+
+    @Test
+    fun `a late fragment of the previous frame does not disturb the frame in progress`() {
+        val assembler = FrameAssembler()
+        assembler.accept(fragment(0, 1, start(1)))
+        assembler.accept(fragment(1, 1, body(2), last = true, count = 2))
+        assembler.accept(fragment(2, 2, start(7)))
+
+        assertNull(assembler.accept(fragment(1, 1, body(2), last = true, count = 2)))
+        val frame = assembler.accept(fragment(3, 2, body(8), last = true, count = 2))
+
+        assertNotNull(frame)
+        assertContentEquals(start(7) + body(8), frame.jpeg)
+        assertEquals(AssemblerStats(completed = 2, dropped = 0, countMismatches = 0), assembler.stats)
+    }
+
+    @Test
+    fun `a late fragment of an abandoned frame does not count it or the frame in progress again`() {
+        val assembler = FrameAssembler()
+        assembler.accept(fragment(0, 1, start(1)))
+        // frame 1's last fragment (seq 1) is late; frame 2 starts first
+        assembler.accept(fragment(2, 2, start(7)))
+        assertEquals(1, assembler.stats.dropped)
+
+        assertNull(assembler.accept(fragment(1, 1, body(2), last = true, count = 2)))
+        val frame = assembler.accept(fragment(3, 2, body(8), last = true, count = 2))
+
+        assertNotNull(frame)
+        assertContentEquals(start(7) + body(8), frame.jpeg)
+        assertEquals(AssemblerStats(completed = 1, dropped = 1, countMismatches = 0), assembler.stats)
+    }
+
+    @Test
+    fun `after a reset the new stream may start with the frame id the old stream ended on`() {
+        val assembler = FrameAssembler()
+        assembler.accept(fragment(0, 1, start(1), last = true, count = 1))
+
+        assembler.reset()
+
+        val frame = assembler.accept(fragment(0, 1, start(2), last = true, count = 1))
+        assertNotNull(frame)
+        assertContentEquals(start(2), frame.jpeg)
+    }
+
+    @Test
+    fun `the accel and its validity come from the last fragment`() {
+        val assembler = FrameAssembler()
+        val otherWord = 0x0050FC02L // x=5, y=63, z=2
+        assembler.accept(fragment(0, 1, start(1), word = otherWord))
+        val withAccel = assembler.accept(fragment(1, 1, body(2), last = true, count = 2))
+        assembler.accept(fragment(2, 2, start(1), word = otherWord))
+        val withoutAccel = assembler.accept(fragment(3, 2, body(2), last = true, count = 2, flags = 0))
+
+        assertEquals(Accel(x = 6, y = 23, z = -68), withAccel?.accel)
+        assertNull(withoutAccel?.accel)
+        assertNotNull(withoutAccel)
+    }
+
+    @Test
     fun `assembles exactly the complete frames of the Phase 0 fixture`() {
         val assembler = FrameAssembler()
         val frames = ArrayList<Frame>()
