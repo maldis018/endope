@@ -512,6 +512,20 @@ internal class ScopeSessionTest {
         }
     }
 
+    @Test
+    fun `setLed right after start, before the run has its sockets, reaches the camera`() = runBlocking {
+        Rig().use { rig ->
+            // The run resolves the camera address on Dispatchers.IO; a setLed that wins the race used to find it unset.
+            repeat(100) { attempt ->
+                rig.session.start()
+                assertTrue(rig.session.setLed(true), "attempt $attempt")
+                rig.session.stop()
+            }
+            assertEquals(100, rig.camera.commandsOf(Cmd.LED).size)
+            assertTrue(rig.sockets.allClosed)
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["silent", "error"])
     fun `setLed returns false when the camera does not ack`(how: String) = runBlocking {

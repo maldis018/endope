@@ -228,7 +228,11 @@ public class ScopeSession(
         private val sockets = mutableSetOf<DatagramSocket>()
         private var closed = false
 
-        private lateinit var host: InetAddress
+        /**
+         * The camera's address, resolved on first use. Lazy and synchronized because [setLed] can send a command before
+         * [execute] has run; a failed lookup throws [IOException] from whichever call needs it first.
+         */
+        private val host: InetAddress by lazy { InetAddress.getByName(config.address.host) }
         private val assembler = FrameAssembler()
         private val fps = RateMeter(FPS_WINDOW.inWholeNanoseconds)
 
@@ -252,7 +256,6 @@ public class ScopeSession(
                             closeAll()
                         }
                     }
-                    host = InetAddress.getByName(config.address.host)
                     val picture = open(null)
                     val status = open(config.address.statusPort)
                     picture.receiveBufferSize = PICTURE_RECEIVE_BUFFER
