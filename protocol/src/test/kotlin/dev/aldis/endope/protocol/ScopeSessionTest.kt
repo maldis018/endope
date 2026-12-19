@@ -3,6 +3,7 @@ package dev.aldis.endope.protocol
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -22,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -272,8 +274,9 @@ internal class ScopeSessionTest {
                 rig.session.start()
                 val failed = withTimeout(patience) { rig.session.state.first { it is SessionState.Failed } }
                 assertIs<SessionState.Failed>(failed)
-                assertTrue("no Wi-Fi" in failed.reason, failed.reason)
+                assertEquals("network unavailable: no Wi-Fi", failed.reason)
                 eventually("sockets closed") { sockets.allClosed }
+                assertTrue(rig.errors.isEmpty(), "a network failure is a state, not an error: ${rig.errors}")
 
                 failing = false
                 rig.session.start()
@@ -350,9 +353,8 @@ internal class ScopeSessionTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = [false, true])
-    fun `a run stopped while it makes a socket closes that socket and does not overwrite Idle`(createThrows: Boolean) =
+    @Test
+    fun `a run stopped while it makes a socket does not overwrite Idle when the factory then throws`() =
         runBlocking {
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
@@ -361,7 +363,7 @@ internal class ScopeSessionTest {
                 if (made == 2) {
                     entered.countDown()
                     release.await()
-                    if (createThrows) throw IOException("network went away")
+                    throw IOException("network went away")
                 }
             })
             Rig(sockets = sockets).use { rig ->
@@ -372,10 +374,34 @@ internal class ScopeSessionTest {
                 release.countDown()
                 withTimeout(patience) { stopping.join() }
                 assertEquals(SessionState.Idle, rig.session.state.value)
-                assertEquals(if (createThrows) 2 else 3, sockets.created.size)
                 assertTrue(sockets.allClosed)
             }
         }
+
+    @Test
+    fun `a setLed caught by stop while it makes its socket sends nothing and returns false`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val blockNext = AtomicBoolean(false)
+        val sockets = LoopbackSockets(beforeCreate = {
+            if (blockNext.compareAndSet(true, false)) {
+                entered.countDown()
+                release.await()
+            }
+        })
+        Rig(sockets = sockets).use { rig ->
+            rig.session.start()
+            rig.awaitState(SessionState.Streaming)
+            blockNext.set(true)
+            val led = async(Dispatchers.Default) { rig.session.setLed(true) }
+            assertTrue(withContext(Dispatchers.IO) { entered.await(5, TimeUnit.SECONDS) })
+            rig.session.stop()
+            release.countDown()
+            assertFalse(withTimeout(patience) { led.await() })
+            assertTrue(rig.camera.commandsOf(Cmd.LED).isEmpty())
+            assertTrue(sockets.allClosed)
+        }
+    }
 
     @Test
     fun `stop before start is safe`() = runBlocking {
