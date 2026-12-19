@@ -1,0 +1,399 @@
+"""Tests for mock_cam.py, and an end-to-end run of suear_snap against it.
+
+Run from the repository root: ``python3 -m unittest discover -s tools``.
+
+The end-to-end tests compile client/suear_snap.c and run it on loopback, so
+they need a C compiler and UDP ports 10005 to 10007 free on 127.0.0.1. Without
+either they are skipped with the reason.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+
+import mock_cam as mc
+import suear_dump as sd
+
+REPO = Path(__file__).resolve().parents[1]
+CLIENT_SOURCE = REPO / "client" / "suear_snap.c"
+
+
+def request(
+    cmd: int, payload: bytes = b"", seq: int = 0x1234, length: int | None = None
+) -> bytes:
+    """A command request as suear_snap sends it."""
+    n = len(payload) if length is None else length
+    return mc.CMD_MAGIC + struct.pack("<HHBBH", seq, cmd, 1, 0, n) + payload
+
+
+def reply_fields(reply: bytes) -> tuple[bytes, int, int, int, bytes]:
+    """Magic, seq, cmd, status, payload of a reply."""
+    magic, seq, cmd, _flag, status, length = struct.unpack_from("<4sHHBBH", reply)
+    return magic, seq, cmd, status, reply[12 : 12 + length]
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.camera = mc.MockCamera(info_port=0, video_port=0)
+        self.addCleanup(self.camera.stop)
+        self.source = ("127.0.0.1", 40000)
+
+    def ask(self, data: bytes, kind: str = "info") -> bytes | None:
+        return self.camera.handle_command(data, self.source, kind)
+
+    def test_devinfo_reply(self) -> None:
+        """Devinfo echoes magic, seq and command with status 0 and a 0x80 byte payload."""
+        magic, seq, cmd, status, payload = reply_fields(
+            self.ask(request(mc.CMD_DEVINFO, seq=77))
+        )
+        self.assertEqual(
+            (magic, seq, cmd, status), (mc.CMD_MAGIC, 77, mc.CMD_DEVINFO, 0)
+        )
+        self.assertEqual(len(payload), 0x80)
+        self.assertEqual(payload[0x7C], 0)  # no aux port, as on the real scope
+
+    def test_open_video_accepts_both_payload_forms(self) -> None:
+        """Open video works with the 192.168.1.1 form (4 byte payload) and the other form (8 bytes with time())."""
+        forms = {
+            "192.168.1.1": struct.pack("<HH", 5001, 0),
+            "other address": struct.pack("<HHI", 5002, 0, int(time.time())),
+        }
+        lengths = {
+            "192.168.1.1": 2,
+            "other address": 8,
+        }  # the length field the client sends
+        for name, payload in forms.items():
+            with self.subTest(name):
+                reply = self.ask(
+                    request(mc.CMD_OPEN_VIDEO, payload, length=lengths[name]), "video"
+                )
+                _, _, _, status, _ = reply_fields(reply)
+                self.assertEqual(status, 0)
+                self.assertEqual(
+                    self.camera.picture_dest,
+                    ("127.0.0.1", struct.unpack("<H", payload[:2])[0]),
+                )
+
+    def test_open_video_without_a_usable_port_is_an_error(self) -> None:
+        """A payload under 2 bytes, or picture port 0, gets status 2 and does not set a destination."""
+        for name, payload in {
+            "no payload": b"",
+            "one byte": b"\x01",
+            "port 0": b"\x00\x00\x00\x00",
+        }.items():
+            with self.subTest(name):
+                reply = self.ask(request(mc.CMD_OPEN_VIDEO, payload), "video")
+                self.assertEqual(reply_fields(reply)[3], mc.STATUS_ERROR)
+        self.assertIsNone(self.camera.picture_dest)
+
+    def test_unknown_command_gets_the_scope_error_status(self) -> None:
+        """Commands the scope lacks, such as exposure get, return status 2 and no payload."""
+        _, seq, cmd, status, payload = reply_fields(self.ask(request(0x10, seq=5)))
+        self.assertEqual((seq, cmd, status, payload), (5, 0x10, mc.STATUS_ERROR, b""))
+
+    def test_command_on_the_wrong_port_is_an_error(self) -> None:
+        """Open video on the info port, and devinfo on the video port, are refused."""
+        self.assertEqual(
+            reply_fields(
+                self.ask(request(mc.CMD_OPEN_VIDEO, struct.pack("<H", 9)), "info")
+            )[3],
+            2,
+        )
+        self.assertEqual(reply_fields(self.ask(request(mc.CMD_DEVINFO), "video"))[3], 2)
+        self.assertIsNone(self.camera.picture_dest)
+
+    def test_garbage_gets_no_reply(self) -> None:
+        """Datagrams with a bad magic or under 12 bytes are ignored."""
+        self.assertIsNone(self.ask(b"\x00" * 20))
+        self.assertIsNone(self.ask(mc.CMD_MAGIC + b"\x00" * 3))
+
+    def test_led_get_set_get(self) -> None:
+        """LED starts on at 100 as observed, a set is remembered and echoed, and a short request errors."""
+        get = request(mc.CMD_LED, bytes([0x01, 0, 0]), length=3)
+        self.assertEqual(reply_fields(self.ask(get))[4], bytes([0x01, 1, 100]))
+        set_off = request(mc.CMD_LED, bytes([0x11, 0, 0]), length=3)
+        self.assertEqual(reply_fields(self.ask(set_off))[4], bytes([0x11, 0, 0]))
+        self.assertEqual(reply_fields(self.ask(get))[4], bytes([0x01, 0, 0]))
+        self.assertEqual(
+            reply_fields(self.ask(request(mc.CMD_LED, b"\x01")))[3], mc.STATUS_ERROR
+        )
+
+
+class FrameTests(unittest.TestCase):
+    def test_accelerometer_word_matches_the_documented_layout(self) -> None:
+        """x=-4, y=58, z=-31 packs to the value computed by hand from docs/protocol.md."""
+        self.assertEqual(mc.pack_accel(-4, 58, -31), 0x2040EA1F)
+
+    def test_accelerometer_value_out_of_range(self) -> None:
+        """A value that needs more than 9 bits is refused instead of corrupting a neighbour."""
+        with self.assertRaises(ValueError):
+            mc.pack_accel(0, 512, 0)
+
+    def test_jpeg_is_padded_and_still_valid(self) -> None:
+        """Frames reach the requested size, start FF D8, end FF D9, and differ per frame number."""
+        a, b = mc.build_jpeg(1, 5000), mc.build_jpeg(2, 5000)
+        self.assertEqual(len(a), 5000)
+        self.assertTrue(a.startswith(b"\xff\xd8") and a.endswith(b"\xff\xd9"))
+        self.assertNotEqual(a, b)
+        with self.assertRaises(ValueError):
+            mc.build_jpeg(0, 100_000)
+
+    def make(self, **kw: object) -> mc.MockCamera:
+        camera = mc.MockCamera(info_port=0, video_port=0, **kw)
+        self.addCleanup(camera.stop)
+        return camera
+
+    def test_fragment_headers(self) -> None:
+        """Fragments carry type 1, increasing seq, one frame id, the last flag only at the end, and the JPEG."""
+        camera = self.make(frame_bytes=4000, fragment_bytes=1400)
+        packets = camera._fragments(0)
+        self.assertEqual(len(packets), 3)
+        self.assertEqual([p[1] for p in packets], [0, 1, 2])
+        self.assertEqual({p[0] for p in packets}, {1})
+        self.assertEqual({p[2] for p in packets}, {0})
+        self.assertEqual([p[3] for p in packets], [0, 0, 1])
+        self.assertEqual({p[5] for p in packets}, {mc.FLAGS_ACCEL_VALID})
+        self.assertEqual(
+            {struct.unpack_from("<I", p, 6)[0] for p in packets}, {0x2040EA1F}
+        )
+        self.assertEqual(struct.unpack_from("<HH", packets[0], 12), (640, 480))
+        self.assertEqual(b"".join(p[16:] for p in packets), mc.build_jpeg(0, 4000))
+
+    def test_byte4_modes(self) -> None:
+        """byte4 'count' puts the fragment count on every fragment; 'last-count' only on the last."""
+        modes = {"count": [3, 3, 3], "last-count": [0, 0, 3]}
+        for mode, expected in modes.items():
+            with self.subTest(mode):
+                camera = self.make(frame_bytes=4000, fragment_bytes=1400, byte4=mode)
+                self.assertEqual([p[4] for p in camera._fragments(0)], expected)
+
+    def test_dropped_frame_omits_the_middle_fragment_but_keeps_the_gap(self) -> None:
+        """Every Nth frame loses its middle fragment; the sequence number still advances over it."""
+        camera = self.make(frame_bytes=4000, fragment_bytes=1400, drop_every=2)
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(receiver.close)
+        receiver.bind(("127.0.0.1", 0))
+        receiver.settimeout(0.5)
+        dest = receiver.getsockname()
+        for frame_no in (0, 1):
+            camera._send_frame(dest, frame_no)
+        seqs = []
+        while True:
+            try:
+                seqs.append(receiver.recv(4096)[1])
+            except TimeoutError:
+                break
+        self.assertEqual(seqs, [0, 1, 2, 3, 5])  # frame 1 lost seq 4
+        self.assertEqual((camera.frames_sent, camera.frames_dropped), (2, 1))
+
+    def test_rejected_settings(self) -> None:
+        """Settings that cannot work are refused up front."""
+        cases = {
+            "fps": {"fps": 0},
+            "fragment too big for the client's buffer": {"fragment_bytes": 4090},
+            "negative drop": {"drop_every": -1},
+            "bad byte4": {"byte4": "index"},
+            "status interval": {"status_interval": 0},
+            "battery": {"battery": 101},
+            "resume without stop": {"resume_after": 1.0},
+            "drop with too few fragments": {
+                "drop_every": 2,
+                "frame_bytes": 2000,
+                "fragment_bytes": 1400,
+            },
+        }
+        for name, kw in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                mc.MockCamera(info_port=0, video_port=0, **kw)
+
+
+def ports_free() -> str | None:
+    """None if loopback ports 10005 to 10007 can be bound, else the reason they cannot."""
+    for port in (mc.PORT_INFO, mc.PORT_VIDEO, mc.PORT_STATUS):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as exc:
+            return f"UDP port {port} on 127.0.0.1 is in use ({exc.strerror})"
+        finally:
+            probe.close()
+    return None
+
+
+class EndToEndTests(unittest.TestCase):
+    """The host build of suear_snap against the mock camera on loopback."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        if compiler is None:
+            raise unittest.SkipTest(
+                "no C compiler (gcc or cc) on PATH to build client/suear_snap.c"
+            )
+        if (reason := ports_free()) is not None:
+            raise unittest.SkipTest(reason)
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.client = str(Path(cls.tmp.name) / "suear_snap")
+        build = subprocess.run(
+            [
+                compiler,
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-o",
+                cls.client,
+                str(CLIENT_SOURCE),
+                "-lm",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if build.returncode != 0:
+            raise AssertionError(f"suear_snap does not build cleanly:\n{build.stderr}")
+
+    def client_cmd(self, dump: str, *flags: str) -> list[str]:
+        return [self.client, "-i", "127.0.0.1", "-R", dump, "-S", "-n", "0", *flags]
+
+    def run_client(
+        self,
+        camera: mc.MockCamera,
+        until: Callable[[str], bool],
+        *flags: str,
+    ) -> tuple[int, str, list[sd.Record]]:
+        """Run the client against the camera until ``until(stderr so far)``, then stop it with SIGINT.
+
+        Stopping on a condition, not on -t, keeps each run as short as the
+        scenario. Returns the exit status, stderr and the parsed dump.
+        """
+        dump = Path(self.tmp.name) / "cap.sdump"
+        lines: list[str] = []
+        camera.start()
+        try:
+            proc = subprocess.Popen(
+                self.client_cmd(str(dump), "-t", "30", *flags),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            reader = threading.Thread(
+                target=lambda: lines.extend(proc.stderr), daemon=True
+            )
+            reader.start()
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not until("".join(lines)):
+                time.sleep(0.05)
+            time.sleep(0.3)  # let the client drain its socket
+            proc.send_signal(signal.SIGINT)
+            proc.wait(timeout=5)
+            reader.join(timeout=2)
+            proc.stderr.close()
+        finally:
+            camera.stop()
+        return proc.returncode, "".join(lines), sd.read_dump(dump)
+
+    def test_summary_matches_what_the_mock_sent(self) -> None:
+        """Frames, dropped frames, fragments and status packets in the dump equal the mock's counters; -P prints progress."""
+        camera = mc.MockCamera(fps=30, max_frames=36, drop_every=4, status_interval=0.5)
+        code, stderr, records = self.run_client(
+            camera, lambda _: camera.finished.is_set(), "-N", "-P", "1"
+        )
+        self.assertEqual(code, 0, stderr)
+        s = sd.summarize(records)
+        self.assertEqual(camera.frames_dropped, 9)
+        self.assertEqual(len(s.dropped_frames), camera.frames_dropped)
+        self.assertEqual(
+            len(s.complete_frames), camera.frames_sent - camera.frames_dropped
+        )
+        self.assertEqual(len(s.fragments), camera.fragments_sent)
+        self.assertEqual(len(s.status_times_s), camera.status_sent)
+        self.assertGreaterEqual(camera.status_sent, 2)
+        self.assertEqual({st.battery for st in s.statuses}, {52})
+        self.assertEqual(s.counts[(sd.CH_INFO, sd.DIR_SENT)], 1)
+        self.assertEqual(s.counts[(sd.CH_VIDEO, sd.DIR_SENT)], 1)
+        self.assertIn("progress: 1.", stderr)
+        # The client's own counts agree with the dump's.
+        self.assertIn(f"{len(s.complete_frames)} frame(s) saved", stderr)
+        self.assertEqual(stderr.count("dropped frame"), camera.frames_dropped)
+
+    def test_no_resend_logs_the_gap_and_stays_quiet(self) -> None:
+        """With -N a 2.2 s outage logs its start and end, and open video is not sent again."""
+        camera = mc.MockCamera(fps=30, max_frames=20, stop_after=0.2, resume_after=2.2)
+        code, stderr, records = self.run_client(
+            camera, lambda err: "video gap ended" in err, "-N"
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("video gap started", stderr)
+        self.assertNotIn("re-sending open video", stderr)
+        self.assertEqual(camera.open_video_requests, 1)
+        self.assertEqual(sd.summarize(records).counts[(sd.CH_VIDEO, sd.DIR_SENT)], 1)
+
+    def test_resend_without_n_restarts_the_stream(self) -> None:
+        """Without -N the client re-sends open video after the gap, and that resumes the stream."""
+        camera = mc.MockCamera(fps=30, max_frames=20, stop_after=0.2)
+        code, stderr, records = self.run_client(
+            camera, lambda _: camera.finished.is_set()
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("re-sending open video", stderr)
+        self.assertNotIn("video gap started", stderr)
+        self.assertGreaterEqual(camera.open_video_requests, 2)
+        s = sd.summarize(records)
+        self.assertEqual(len(s.complete_frames), 20)
+        self.assertTrue(any(length > 1.9 for _, length in s.gaps), s.gaps)  # the outage
+
+    def test_unwritable_dump_is_an_error(self) -> None:
+        """A dump that cannot be opened fails the run before any network traffic."""
+        done = subprocess.run(
+            [self.client, "-i", "127.0.0.1", "-R", "/nonexistent-dir/cap.sdump"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("raw dump: can't open", done.stderr)
+
+    @unittest.skipUnless(
+        os.path.exists("/dev/full"), "needs /dev/full to simulate a full disk"
+    )
+    def test_failed_dump_write_is_an_error(self) -> None:
+        """A write error on the dump (disk full) stops the run with a nonzero exit."""
+        done = subprocess.run(
+            [self.client, "-i", "127.0.0.1", "-R", "/dev/full"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("raw dump: write failed", done.stderr)
+
+    def test_sigint_ends_the_run_with_a_complete_dump(self) -> None:
+        """Ctrl+C stops the client cleanly (exit 0) and the dump parses to its last whole record."""
+        camera = mc.MockCamera(fps=30)
+        code, stderr, records = self.run_client(
+            camera, lambda _: camera.frames_sent >= 20
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("stopped by signal", stderr)
+        s = sd.summarize(records)
+        self.assertGreaterEqual(len(s.complete_frames), 19)
+        self.assertEqual(len(s.dropped_frames), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
