@@ -287,7 +287,7 @@ internal class ScopeSessionTest {
     @Test
     fun `a send that throws IOException gives Failed and closes every socket`() = runBlocking {
         // Sockets 0 and 1 are the picture and status sockets; the first command socket can't send.
-        val sockets = LoopbackSockets(sendFailsFrom = 2)
+        val sockets = LoopbackSockets(beforeSend = { index -> if (index >= 2) throw IOException("Network is unreachable") })
         Rig(sockets = sockets).use { rig ->
             rig.session.start()
             val failed = withTimeout(patience) { rig.session.state.first { it is SessionState.Failed } }
@@ -379,6 +379,34 @@ internal class ScopeSessionTest {
         }
 
     @Test
+    fun `a stopped run does not write the battery of the run after it`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holdStatus = AtomicBoolean(false)
+        // Socket 1 is the first run's status socket: hold the push it received until the next run has started.
+        val sockets = LoopbackSockets(afterReceive = { index ->
+            if (index == 1 && holdStatus.compareAndSet(true, false)) {
+                entered.countDown()
+                release.await()
+            }
+        })
+        Rig(sockets = sockets).use { rig ->
+            rig.session.start()
+            rig.awaitState(SessionState.Streaming)
+            holdStatus.set(true)
+            rig.camera.pushStatus(statusPush(flag = 0))
+            assertTrue(withContext(Dispatchers.IO) { entered.await(5, TimeUnit.SECONDS) })
+            val stopping = launch(Dispatchers.Default) { rig.session.stop() }
+            rig.awaitState(SessionState.Idle)
+            rig.session.start()
+            release.countDown()
+            withTimeout(patience) { stopping.join() }
+            assertEquals(null, rig.session.battery.value)
+            assertTrue(rig.session.stats.value.lastStatusAtNanos == null)
+        }
+    }
+
+    @Test
     fun `a setLed caught by stop while it makes its socket sends nothing and returns false`() = runBlocking {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -420,6 +448,30 @@ internal class ScopeSessionTest {
             rig.scope.cancel()
             rig.awaitState(SessionState.Idle)
             eventually("sockets closed") { rig.sockets.allClosed }
+        }
+    }
+
+    @Test
+    fun `cancelling the scope while a command is being sent leaves Idle, not Failed`() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        // Socket 2 is the first command socket: hold its devinfo send until the scope is cancelled and the socket
+        // closed, so the send then throws "Socket is closed".
+        val sockets = LoopbackSockets(beforeSend = { index ->
+            if (index == 2 && entered.count > 0) {
+                entered.countDown()
+                release.await()
+            }
+        })
+        Rig(sockets = sockets).use { rig ->
+            rig.session.start()
+            assertTrue(withContext(Dispatchers.IO) { entered.await(5, TimeUnit.SECONDS) })
+            rig.scope.cancel()
+            eventually("the command socket closed") { sockets.created[2].isClosed }
+            release.countDown()
+            rig.awaitState(SessionState.Idle)
+            assertTrue(rig.states.none { it.first is SessionState.Failed }, rig.states.toString())
+            assertTrue(sockets.allClosed)
         }
     }
 

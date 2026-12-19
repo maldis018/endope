@@ -222,20 +222,26 @@ internal class FakeCamera : AutoCloseable {
 internal class LoopbackSockets(
     /** Called before each socket is made, with the number of sockets made so far; throw from it to fail creation. */
     private val beforeCreate: (made: Int) -> Unit = {},
-    /** Sockets from this index on throw [IOException] on send, like a network that went away. */
-    private val sendFailsFrom: Int = Int.MAX_VALUE,
+    /** Called before each send with the index of the sending socket; throw [IOException] to fail the send. */
+    private val beforeSend: (socket: Int) -> Unit = {},
+    /** Called after each datagram a socket receives, with that socket's index, before the session sees it. */
+    private val afterReceive: (socket: Int) -> Unit = {},
 ) : SocketFactory {
     val created = CopyOnWriteArrayList<DatagramSocket>()
 
     override fun create(localPort: Int?): DatagramSocket {
         beforeCreate(created.size)
-        val address = InetSocketAddress(LOOPBACK, localPort ?: 0)
-        val socket = if (created.size >= sendFailsFrom) {
-            object : DatagramSocket(address) {
-                override fun send(p: DatagramPacket) = throw IOException("Network is unreachable")
+        val index = created.size
+        val socket = object : DatagramSocket(InetSocketAddress(LOOPBACK, localPort ?: 0)) {
+            override fun send(p: DatagramPacket) {
+                beforeSend(index)
+                super.send(p)
             }
-        } else {
-            DatagramSocket(address)
+
+            override fun receive(p: DatagramPacket) {
+                super.receive(p)
+                afterReceive(index)
+            }
         }
         created += socket
         return socket
