@@ -90,6 +90,7 @@ TINY_JPEG: Final[bytes] = base64.b64decode(
 )
 MAX_COMMENT_BYTES: Final[int] = 0xFFFF - 2
 
+MAX_FRAGMENTS_PER_FRAME: Final[int] = 255  # byte 4 of the header is a u8
 HEADER_LEN: Final[int] = 16
 MAX_FRAGMENT_BYTES: Final[int] = (
     4096 - HEADER_LEN
@@ -212,6 +213,12 @@ class MockCamera:
             raise ValueError("resume-after needs stop-after")
         frame_len = len(build_jpeg(0, frame_bytes))
         self.fragments_per_frame = -(-frame_len // fragment_bytes)
+        if self.fragments_per_frame > MAX_FRAGMENTS_PER_FRAME:
+            raise ValueError(
+                f"frames of {self.fragments_per_frame} fragments do not fit the one byte "
+                f"fragment count (at most {MAX_FRAGMENTS_PER_FRAME}); raise fragment-bytes "
+                "or lower frame-bytes"
+            )
         if drop_every and self.fragments_per_frame < 3:
             raise ValueError(
                 "drop-every needs frames of at least 3 fragments "
@@ -242,7 +249,11 @@ class MockCamera:
         self.finished = threading.Event()
 
         self._info = self._bind(info_port)
-        self._video = self._bind(video_port)
+        try:
+            self._video = self._bind(video_port)
+        except OSError:
+            self._info.close()
+            raise
         self.info_port = self._info.getsockname()[1]
         self.video_port = self._video.getsockname()[1]
         self._out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

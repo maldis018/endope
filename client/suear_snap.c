@@ -66,6 +66,7 @@ enum { DIR_RECV = 0, DIR_SENT = 1 };
 
 static int g_dump_fd = -1;
 static int g_dump_failed;
+static off_t g_dump_good_off; /* end of the last whole record written */
 static uint64_t g_start_us;
 static volatile sig_atomic_t g_stop; /* set by SIGINT, SIGTERM, SIGHUP while dumping */
 static int g_status_packets;
@@ -83,7 +84,10 @@ static uint64_t mono_us(void)
 }
 static uint64_t elapsed_us(void) { return mono_us() - g_start_us; }
 
-/* Write all of buf to the dump. Any failure is reported once and stops the run. */
+/*
+ * Write all of buf to the dump. Any failure is reported once and stops the
+ * run, and the file is cut back to its last whole record so it still parses.
+ */
 static int dump_write(const uint8_t *buf, size_t len)
 {
     size_t off = 0;
@@ -94,10 +98,12 @@ static int dump_write(const uint8_t *buf, size_t len)
             fprintf(stderr, "raw dump: write failed: %s\n", w < 0 ? strerror(errno) : "short write");
             g_dump_failed = 1;
             g_stop = 1;
+            if (ftruncate(g_dump_fd, g_dump_good_off) < 0) { /* best effort, e.g. not a regular file */ }
             return -1;
         }
         off += (size_t)w;
     }
+    g_dump_good_off += (off_t)len;
     return 0;
 }
 
@@ -112,7 +118,7 @@ static void dump_record(int channel, int dir, const uint8_t *data, int len)
     rec[9] = dir;
     put16(rec + 10, len);
     memcpy(rec + DUMP_RECORD_HEADER, data, len);
-    /* One write() per record, so a stop never leaves half a record behind. */
+    /* One write() per record, so a signal never leaves half a record behind. */
     dump_write(rec, DUMP_RECORD_HEADER + len);
 }
 

@@ -9,6 +9,8 @@ either they are skipped with the reason.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -221,6 +223,7 @@ class FrameTests(unittest.TestCase):
         cases = {
             "fps": {"fps": 0},
             "fragment too big for the client's buffer": {"fragment_bytes": 4090},
+            "more than 255 fragments per frame": {"fragment_bytes": 50},
             "negative drop": {"drop_every": -1},
             "bad drop-which": {"drop_which": "first"},
             "bad byte4": {"byte4": "index"},
@@ -236,6 +239,135 @@ class FrameTests(unittest.TestCase):
         for name, kw in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 mc.MockCamera(info_port=0, video_port=0, **kw)
+
+
+def open_video(camera: mc.MockCamera, picture_port: int) -> None:
+    """Send the camera an open video request naming ``picture_port``, as the client does."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.sendto(
+            request(mc.CMD_OPEN_VIDEO, struct.pack("<HH", picture_port, 0)),
+            ("127.0.0.1", camera.video_port),
+        )
+
+
+def synthetic_dump_records() -> list[sd.Record]:
+    """Records for a replay: two pictures and a status datagram 0.1 s apart, plus ones that must not replay."""
+
+    def rec(ts_us: int, channel: int, direction: int, payload: bytes) -> sd.Record:
+        return sd.Record(ts_us, channel, direction, memoryview(payload))
+
+    return [
+        rec(5_000, sd.CH_INFO, sd.DIR_RECEIVED, b"info reply"),
+        rec(1_000_000, sd.CH_PICTURE, sd.DIR_RECEIVED, b"picture one"),
+        rec(1_050_000, sd.CH_PICTURE, sd.DIR_SENT, b"not replayed"),
+        rec(1_100_000, sd.CH_STATUS, sd.DIR_RECEIVED, b"status one"),
+        rec(1_200_000, sd.CH_PICTURE, sd.DIR_RECEIVED, b"picture two"),
+    ]
+
+
+class ReplayTests(unittest.TestCase):
+    def listen(self) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(3)
+        return sock
+
+    def test_replays_received_pictures_and_status_with_original_timing(self) -> None:
+        """Only received picture and status datagrams go out, in order, 0.1 s apart as recorded."""
+        pictures, statuses = self.listen(), self.listen()
+        camera = mc.MockCamera(
+            info_port=0,
+            video_port=0,
+            status_port=statuses.getsockname()[1],
+            replay=synthetic_dump_records(),
+        )
+        self.addCleanup(camera.stop)
+        camera.start()
+        open_video(camera, pictures.getsockname()[1])
+        first = pictures.recv(4096)
+        t_first = time.monotonic()
+        status = statuses.recv(4096)
+        t_status = time.monotonic()
+        second = pictures.recv(4096)
+        t_second = time.monotonic()
+        self.assertEqual(
+            (first, status, second), (b"picture one", b"status one", b"picture two")
+        )
+        self.assertGreater(t_status - t_first, 0.05)  # recorded 0.1 s apart
+        self.assertGreater(t_second - t_status, 0.05)
+        self.assertTrue(camera.finished.wait(2))
+        self.assertEqual((camera.fragments_sent, camera.status_sent), (2, 1))
+        self.assertEqual(camera.summary(), "replayed 2 picture and 1 status datagrams")
+
+    def test_nothing_to_replay_finishes_instead_of_hanging(self) -> None:
+        """A dump with no received picture or status datagrams (say, a control-only capture) ends the replay."""
+        only_commands = [synthetic_dump_records()[0], synthetic_dump_records()[2]]
+        camera = mc.MockCamera(info_port=0, video_port=0, replay=only_commands)
+        self.addCleanup(camera.stop)
+        camera.start()
+        open_video(camera, self.listen().getsockname()[1])
+        self.assertTrue(
+            camera.finished.wait(2), "replay thread died or hung on an empty dump"
+        )
+        self.assertEqual(camera.fragments_sent, 0)
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, argv: list[str]) -> tuple[int, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = mc.main(argv)
+        return code, err.getvalue()
+
+    def test_unreadable_replay_file_is_exit_1(self) -> None:
+        """A replay file that is missing, or is not a dump, exits 1 with a message and binds nothing."""
+        with tempfile.TemporaryDirectory() as d:
+            junk = Path(d) / "junk.sdump"
+            junk.write_bytes(b"not a dump at all, but long enough")
+            for name, path in {
+                "missing": Path(d) / "none.sdump",
+                "not a dump": junk,
+            }.items():
+                with self.subTest(name):
+                    code, err = self.run_main(["--replay", str(path), "--quiet"])
+                    self.assertEqual(code, 1)
+                    self.assertIn("can't replay", err)
+
+    def test_bad_setting_is_exit_2(self) -> None:
+        """A setting the mock refuses exits 2 with the reason."""
+        code, err = self.run_main(["--fps", "0"])
+        self.assertEqual(code, 2)
+        self.assertIn("fps must be positive", err)
+
+    def test_port_in_use_is_exit_1(self) -> None:
+        """If the info port is already bound, main says so and exits 1 instead of a traceback."""
+        taken = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(taken.close)
+        try:
+            taken.bind(("127.0.0.1", mc.PORT_INFO))
+        except OSError:
+            pass  # already in use elsewhere, which is the condition under test
+        code, err = self.run_main([])
+        self.assertEqual(code, 1)
+        self.assertIn("can't bind", err)
+
+    def test_video_port_in_use_frees_the_info_port(self) -> None:
+        """When only the video port is taken, the half-made camera does not keep the info port bound."""
+        taken, spare = (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)
+        )
+        self.addCleanup(taken.close)
+        self.addCleanup(spare.close)
+        taken.bind(("127.0.0.1", 0))
+        spare.bind(("127.0.0.1", 0))
+        info_port = spare.getsockname()[1]
+        spare.close()  # free again, so the camera can take it
+        with self.assertRaises(OSError):
+            mc.MockCamera(info_port=info_port, video_port=taken.getsockname()[1])
+        again = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(again.close)
+        again.bind(("127.0.0.1", info_port))  # raises if the failed camera leaked it
 
 
 def ports_free() -> str | None:
@@ -477,9 +609,12 @@ class EndToEndTests(unittest.TestCase):
             done = self.run_failing_dump(wrapper, str(Path(d) / "cap.sdump"))
             elapsed = time.monotonic() - started
             size = (Path(d) / "cap.sdump").stat().st_size
+            # Cut back to its last whole record, so the dump still parses.
+            records = sd.read_dump(Path(d) / "cap.sdump")
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("raw dump: write failed: File too large", done.stderr)
-        self.assertLessEqual(size, 51200)
+        self.assertLess(size, 51200)
+        self.assertGreater(len(records), 10)
         self.assertLess(elapsed, 2.5)  # stopped on the failure, not at -t 3
 
     def test_progress_interval_must_be_positive(self) -> None:
