@@ -355,32 +355,68 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(len(s.complete_frames), 20)
         self.assertTrue(any(length > 1.9 for _, length in s.gaps), s.gaps)  # the outage
 
+    def run_failing_dump(
+        self, wrapper: list[str], dump: str
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the client with a camera that would let it succeed, so only the dump can make it fail."""
+        camera = mc.MockCamera(fps=30)
+        camera.start()
+        try:
+            return subprocess.run(
+                [
+                    *wrapper,
+                    self.client,
+                    "-i",
+                    "127.0.0.1",
+                    "-R",
+                    dump,
+                    "-S",
+                    "-n",
+                    "0",
+                    "-t",
+                    "3",
+                ],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+        finally:
+            camera.stop()
+
     def test_unwritable_dump_is_an_error(self) -> None:
-        """A dump that cannot be opened fails the run before any network traffic."""
-        done = subprocess.run(
-            [self.client, "-i", "127.0.0.1", "-R", "/nonexistent-dir/cap.sdump"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertNotEqual(done.returncode, 0)
+        """A dump that cannot be opened fails the run at once, even though the camera is there."""
+        done = self.run_failing_dump([], "/nonexistent-dir/cap.sdump")
+        self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("raw dump: can't open", done.stderr)
+        self.assertNotIn(
+            "picture port", done.stderr
+        )  # it never got as far as the network
 
     @unittest.skipUnless(
         os.path.exists("/dev/full"), "needs /dev/full to simulate a full disk"
     )
-    def test_failed_dump_write_is_an_error(self) -> None:
-        """A write error on the dump (disk full) stops the run with a nonzero exit."""
-        done = subprocess.run(
-            [self.client, "-i", "127.0.0.1", "-R", "/dev/full"],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertNotEqual(done.returncode, 0)
+    def test_dump_that_fails_on_the_first_write_is_an_error(self) -> None:
+        """A dump on a full disk fails writing its header and the run exits nonzero."""
+        done = self.run_failing_dump([], "/dev/full")
+        self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("raw dump: write failed", done.stderr)
+
+    @unittest.skipUnless(shutil.which("sh"), "needs sh to set a file size limit")
+    def test_dump_that_fails_mid_run_is_an_error(self) -> None:
+        """A write that fails after the capture started stops the run and the exit status is nonzero."""
+        # ulimit -f 1 caps files at 512 bytes; SIGXFSZ is ignored so write() returns EFBIG instead.
+        wrapper = ["sh", "-c", 'trap "" XFSZ; ulimit -f 1; exec "$@"', "sh"]
+        with tempfile.TemporaryDirectory() as d:
+            started = time.monotonic()
+            done = self.run_failing_dump(wrapper, str(Path(d) / "cap.sdump"))
+            elapsed = time.monotonic() - started
+            size = (Path(d) / "cap.sdump").stat().st_size
+        self.assertEqual(done.returncode, 1, done.stderr)
+        self.assertIn("raw dump: write failed: File too large", done.stderr)
+        self.assertLessEqual(size, 512)
+        self.assertLess(elapsed, 2.5)  # stopped on the failure, not at -t 3
 
     def test_sigint_ends_the_run_with_a_complete_dump(self) -> None:
         """Ctrl+C stops the client cleanly (exit 0) and the dump parses to its last whole record."""
