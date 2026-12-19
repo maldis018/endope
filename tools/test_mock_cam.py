@@ -10,6 +10,7 @@ either they are skipped with the reason.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import socket
@@ -186,7 +187,7 @@ class FrameTests(unittest.TestCase):
         receiver.bind(("127.0.0.1", 0))
         receiver.settimeout(0.5)
         dest = receiver.getsockname()
-        for frame_no in (0, 1):
+        for frame_no in (0, 1, 2):
             camera._send_frame(dest, frame_no)
         seqs = []
         while True:
@@ -194,8 +195,8 @@ class FrameTests(unittest.TestCase):
                 seqs.append(receiver.recv(4096)[1])
             except TimeoutError:
                 break
-        self.assertEqual(seqs, [0, 1, 2, 3, 5])  # frame 1 lost seq 4
-        self.assertEqual((camera.frames_sent, camera.frames_dropped), (2, 1))
+        self.assertEqual(seqs, [0, 1, 2, 3, 5, 6, 7, 8])  # frame 1 lost seq 4
+        self.assertEqual((camera.frames_sent, camera.frames_dropped), (3, 1))
 
     def test_rejected_settings(self) -> None:
         """Settings that cannot work are refused up front."""
@@ -329,7 +330,25 @@ class EndToEndTests(unittest.TestCase):
         # Each status push asked for an ack; the client sent one and dumped it.
         self.assertEqual(camera.status_acks_received, camera.status_sent)
         self.assertEqual(s.counts[(sd.CH_STATUS, sd.DIR_SENT)], camera.status_sent)
-        self.assertIn("progress: 1.", stderr)
+        self.assertEqual(s.counts[(sd.CH_INFO, sd.DIR_RECEIVED)], 1)
+        self.assertEqual(s.counts[(sd.CH_VIDEO, sd.DIR_RECEIVED)], 1)
+        # Channels are told apart by port: devinfo (0x01) on info, open video (0x04) on video.
+        sent_cmd = {
+            r.channel: int.from_bytes(r.payload[6:8], "little")
+            for r in records
+            if r.direction == sd.DIR_SENT and r.channel in (sd.CH_INFO, sd.CH_VIDEO)
+        }
+        self.assertEqual(sent_cmd, {sd.CH_INFO: 0x01, sd.CH_VIDEO: 0x04})
+        # The -P line carries the live counters.
+        progress = re.findall(
+            r"progress: ([\d.]+)s, (\d+) frames, (\d+) dropped, (\d+) status packets, ([\d.]+)s since last frame",
+            stderr,
+        )
+        self.assertTrue(progress, stderr)
+        _, frames, dropped, statuses, _ = progress[-1]
+        self.assertGreater(int(frames), 10)
+        self.assertGreater(int(dropped), 0)
+        self.assertGreaterEqual(int(statuses), 1)
         # The client's own counts agree with the dump's.
         self.assertIn(f"{len(s.complete_frames)} frame(s) saved", stderr)
         self.assertEqual(stderr.count("dropped frame"), camera.frames_dropped)
