@@ -25,10 +25,25 @@ class PacketsTest {
     }
 
     @Test
-    fun `decodeHeader reads a reply with a nonzero status byte`() {
-        val reply = bytes("ee ff ee ff aa db 04 00 00 02 00 00")
+    fun `decodeHeader reads the fixture replies, which echo byte 8 as 1`() {
+        val devinfoReply = bytes("ee ff ee ff a9 db 01 00 01 00 80 00")
+        val openVideoReply = bytes("ee ff ee ff aa db 04 00 01 00 00 00")
 
-        assertEquals(CommandHeader(seq = 0xDBAA, cmd = 4, flag = 0, status = 2, length = 0), decodeHeader(reply))
+        assertEquals(
+            CommandHeader(seq = 0xDBA9, cmd = 1, flag = 1, status = 0, length = 0x80),
+            decodeHeader(devinfoReply),
+        )
+        assertEquals(
+            CommandHeader(seq = 0xDBAA, cmd = 4, flag = 1, status = 0, length = 0),
+            decodeHeader(openVideoReply),
+        )
+    }
+
+    @Test
+    fun `decodeHeader reads a nonzero status byte`() {
+        val reply = bytes("ee ff ee ff aa db 04 00 01 02 00 00")
+
+        assertEquals(2, decodeHeader(reply)?.status)
     }
 
     @Test

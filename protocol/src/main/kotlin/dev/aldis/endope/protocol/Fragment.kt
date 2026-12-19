@@ -40,7 +40,8 @@ private const val HEADER_SIZE_V6: Int = 28
  * Decodes the header of a picture datagram, looking at no more than [length] bytes of [data].
  *
  * Handles types 1 and 6. Returns null for any other type (5 is audio) or for a datagram shorter than its header.
- * The JPEG slice is `data[headerSize until length]`.
+ * The JPEG slice is `data[headerSize until usable]` where `usable` is [length] limited to `data.size`; a [length]
+ * beyond the array is accepted here, so limit it the same way before slicing.
  */
 public fun decodeFragment(data: ByteArray, length: Int = data.size): FragmentHeader? {
     val available = usableLength(data, length)

@@ -26,7 +26,8 @@ public object Cmd {
  *
  * @property seq u16 sequence number; a reply echoes the request's.
  * @property cmd u16 command id.
- * @property flag byte 8: 1 in requests, 0 in replies and in the status pushes seen so far.
+ * @property flag byte 8: 1 in requests and in the replies seen in the fixture (they echo it), 0 in every status push
+ * seen so far. Do not use it to tell a reply from a request.
  * @property status byte 9: nonzero in a reply means error.
  * @property length u16 payload length as the header states it.
  */
