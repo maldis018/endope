@@ -1,6 +1,8 @@
 package dev.aldis.endope.protocol
 
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -26,6 +28,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
@@ -44,12 +47,12 @@ internal class ScopeSessionTest {
     /** Upper bound for anything that should happen promptly; only reached when a test is failing. */
     private val patience = 5.seconds
 
-    private fun config(camera: FakeCamera, ledOnConnect: Boolean = false, timeout: Duration = commandTimeout) =
+    private fun config(camera: FakeCamera, ledOnConnect: Boolean, timeout: Duration, reconnect: Duration) =
         SessionConfig(
             address = camera.address,
             ledOnConnect = ledOnConnect,
             resendAfter = resendAfter,
-            reconnectAfter = reconnectAfter,
+            reconnectAfter = reconnect,
             commandTimeout = timeout,
             commandRetries = commandRetries,
         )
@@ -58,12 +61,13 @@ internal class ScopeSessionTest {
     private inner class Rig(
         ledOnConnect: Boolean = false,
         timeout: Duration = commandTimeout,
+        reconnect: Duration = reconnectAfter,
         val sockets: LoopbackSockets = LoopbackSockets(),
     ) : AutoCloseable {
         val camera = FakeCamera()
         val errors = CopyOnWriteArrayList<Throwable>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, e -> errors += e })
-        val session = ScopeSession(config(camera, ledOnConnect, timeout), sockets, scope)
+        val session = ScopeSession(config(camera, ledOnConnect, timeout, reconnect), sockets, scope)
         val states = CopyOnWriteArrayList<Pair<SessionState, Long>>()
         private val observers = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
 
@@ -162,23 +166,56 @@ internal class ScopeSessionTest {
     }
 
     @Test
-    fun `re-sends open video once the camera has been quiet for resendAfter, and the stream resumes`() = runBlocking {
-        Rig().use { rig ->
+    fun `re-sends open video every resendAfter while the camera is quiet, and the stream resumes`() = runBlocking {
+        Rig(reconnect = 30.seconds).use { rig ->
             val frames = rig.recordFrames()
             rig.session.start()
             rig.awaitState(SessionState.Streaming)
+            rig.camera.streamOnOpenVideo = false
             rig.camera.streaming = false
             Thread.sleep(20) // let a frame in progress finish
             val lastSent = rig.camera.lastFrameSentAt
-            val framesBefore = rig.camera.framesSent
+            val framesBefore = frames.size
 
-            eventually("a second open video") { rig.camera.commandsOf(Cmd.OPEN_VIDEO).size >= 2 }
-            val resend = rig.camera.commandsOf(Cmd.OPEN_VIDEO)[1]
-            assertTrue(resend.atNanos - lastSent >= resendAfter.inWholeNanoseconds, "re-sent too early")
+            eventually("two re-sends") { rig.camera.commandsOf(Cmd.OPEN_VIDEO).size >= 3 }
+            val (_, first, second) = rig.camera.commandsOf(Cmd.OPEN_VIDEO).map { it.atNanos }
+            assertTrue(first - lastSent >= resendAfter.inWholeNanoseconds, "re-sent too early")
+            assertTrue(second - first >= resendAfter.inWholeNanoseconds, "re-sent again too early")
 
-            eventually("frames after the re-send") { frames.size > framesBefore + 2 }
+            rig.camera.streamOnOpenVideo = true
+            eventually("frames after a re-send") { frames.size > framesBefore + 2 }
             assertFalse(rig.stateSeen(SessionState.Reconnecting))
             assertEquals(SessionState.Streaming, rig.session.state.value)
+        }
+    }
+
+    @Test
+    fun `a camera that answers but sends no video stays Connecting and is asked again`() = runBlocking {
+        Rig().use { rig ->
+            rig.camera.streamOnOpenVideo = false
+            rig.session.start()
+            eventually("devinfo re-run after reconnectAfter") { rig.camera.commandsOf(Cmd.DEVINFO).size >= 2 }
+            eventually("open video after it") { rig.camera.commandsOf(Cmd.OPEN_VIDEO).last().atNanos > rig.camera.commandsOf(Cmd.DEVINFO)[1].atNanos }
+            assertEquals(listOf<SessionState>(SessionState.Idle, SessionState.Connecting), rig.states.map { it.first })
+        }
+    }
+
+    @Test
+    fun `frames coming back during Reconnecting end the devinfo retries`() = runBlocking {
+        Rig().use { rig ->
+            rig.session.start()
+            rig.awaitState(SessionState.Streaming)
+            rig.camera.devinfoReply = DevinfoReply.SILENT
+            rig.camera.streamOnOpenVideo = false
+            rig.camera.streaming = false
+            rig.awaitState(SessionState.Reconnecting)
+            eventually("devinfo retried") { rig.camera.commandsOf(Cmd.DEVINFO).size >= 2 }
+
+            rig.camera.streaming = true
+            rig.awaitState(SessionState.Streaming)
+            val devinfos = rig.camera.commandsOf(Cmd.DEVINFO).size
+            delay(400)
+            assertTrue(rig.camera.commandsOf(Cmd.DEVINFO).size - devinfos <= commandRetries, "devinfo kept going")
         }
     }
 
@@ -300,6 +337,45 @@ internal class ScopeSessionTest {
             assertEquals(1, rig.camera.commandsOf(Cmd.DEVINFO).size)
         }
     }
+
+    @Test
+    fun `start while a run is going is a no-op`() = runBlocking {
+        Rig().use { rig ->
+            rig.session.start()
+            rig.awaitState(SessionState.Streaming)
+            rig.session.start()
+            delay(100)
+            assertEquals(SessionState.Streaming, rig.session.state.value)
+            assertEquals(1, rig.camera.commandsOf(Cmd.DEVINFO).size)
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `a run stopped while it makes a socket closes that socket and does not overwrite Idle`(createThrows: Boolean) =
+        runBlocking {
+            val entered = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            // Sockets 0 and 1 are the picture and status sockets; block the first command socket until stop ran.
+            val sockets = LoopbackSockets(beforeCreate = { made ->
+                if (made == 2) {
+                    entered.countDown()
+                    release.await()
+                    if (createThrows) throw IOException("network went away")
+                }
+            })
+            Rig(sockets = sockets).use { rig ->
+                rig.session.start()
+                assertTrue(withContext(Dispatchers.IO) { entered.await(5, TimeUnit.SECONDS) })
+                val stopping = launch(Dispatchers.Default) { rig.session.stop() }
+                rig.awaitState(SessionState.Idle)
+                release.countDown()
+                withTimeout(patience) { stopping.join() }
+                assertEquals(SessionState.Idle, rig.session.state.value)
+                assertEquals(if (createThrows) 2 else 3, sockets.created.size)
+                assertTrue(sockets.allClosed)
+            }
+        }
 
     @Test
     fun `stop before start is safe`() = runBlocking {
