@@ -6,7 +6,7 @@ Created in [T3 Code](https://t3.codes).
 
 ## Endope (Android app)
 
-Endope is the Android viewer for the scope, planned in `docs/android-app-plan.md`. It lives in the Gradle modules `:app` (Compose UI) and `:protocol` (Kotlin/JVM wire protocol, no Android imports).
+Endope is the Android viewer for the scope, planned in `docs/android-app-plan.md`. It lives in the Gradle modules `:app` (Compose UI) and `:protocol` (Kotlin/JVM wire protocol, no Android imports, tests on JUnit 6).
 
 ### Build
 

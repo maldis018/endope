@@ -6,6 +6,7 @@ composeBom = "2026.09.00"
 activityCompose = "1.13.1"
 coreKtx = "1.19.1"
 coroutines = "1.11.0"
+# JUnit 6 (Jupiter 6.x); the API is source compatible with JUnit 5 tests.
 junit = "6.1.3"
 
 [libraries]
