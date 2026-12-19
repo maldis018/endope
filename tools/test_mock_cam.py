@@ -198,6 +198,38 @@ class ServingTests(unittest.TestCase):
             reply, _ = client.recvfrom(4096)
         self.assertEqual(reply_fields(reply)[3], mc.STATUS_OK)
 
+    def test_garbage_over_the_socket_does_not_kill_serving(self) -> None:
+        """A datagram the mock ignores gets no reply, and the next valid request is still answered."""
+        camera = self.make()
+        camera.start()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(2)
+            client.sendto(b"garbage", ("127.0.0.1", camera.info_port))
+            client.sendto(request(mc.CMD_DEVINFO), ("127.0.0.1", camera.info_port))
+            reply, _ = client.recvfrom(4096)
+        self.assertEqual(reply_fields(reply)[:2], (mc.CMD_MAGIC, 0x1234))
+        self.assertEqual(reply_fields(reply)[3], mc.STATUS_OK)
+
+    def test_stop_after_streams_until_then_and_not_after(self) -> None:
+        """With stop-after 0.5 the mock streams for about half a second, then sends nothing more."""
+        camera = self.make(fps=30, stop_after=0.5)
+        camera.start()
+        receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(receiver.close)
+        receiver.bind(("127.0.0.1", 0))
+        open_video(camera, receiver.getsockname()[1])
+        time.sleep(0.3)
+        before_outage = camera.frames_sent
+        self.assertGreaterEqual(before_outage, 4)  # 30 fps, so about 9 by now
+        time.sleep(0.6)
+        after_outage = camera.frames_sent
+        time.sleep(0.3)
+        self.assertEqual(camera.frames_sent, after_outage)  # silent
+        self.assertLess(
+            after_outage, 25
+        )  # it stopped near 15, not at the end of the run
+        self.assertGreater(after_outage, before_outage)
+
     def test_status_ack_is_counted_only_when_it_is_one(self) -> None:
         """Only a 12 byte datagram with the command magic and byte 8 cleared counts as an ack."""
         camera = self.make()
@@ -725,13 +757,20 @@ class EndToEndTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 2, done.stderr)
                 self.assertIn("-P needs a positive number", done.stderr)
 
+    def dump_has_frames(self, size: int) -> bool:
+        """True once the client has dumped at least ``size`` bytes, so it has handled whole frames."""
+        try:
+            return (Path(self.tmp.name) / "cap.sdump").stat().st_size >= size
+        except FileNotFoundError:
+            return False
+
     def test_stop_signals_end_the_run_with_a_complete_dump(self) -> None:
         """SIGINT, SIGTERM and SIGHUP stop the client cleanly (exit 0) with a dump that parses whole."""
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=sig.name):
                 camera = mc.MockCamera(fps=30)
                 code, stderr, records = self.run_client(
-                    camera, lambda _, c=camera: c.frames_sent >= 6, stop_signal=sig
+                    camera, lambda _: self.dump_has_frames(40_000), stop_signal=sig
                 )
                 self.assertEqual(code, 0, stderr)
                 self.assertIn("stopped by signal", stderr)

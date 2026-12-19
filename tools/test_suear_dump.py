@@ -202,6 +202,22 @@ class FragmentTests(unittest.TestCase):
         self.assertEqual(len(sd.format_fragments(records, 0).splitlines()), 1)
 
 
+class OtherPictureDatagramTests(unittest.TestCase):
+    def test_empty_picture_datagram_is_listed_and_counted(self) -> None:
+        """A zero-length picture datagram prints as a dash line and counts as not a fragment."""
+        data = (
+            file_header()
+            + picture(1000, b"")
+            + picture(2000, fragment(0, 1, last=1, data=JPEG_HEAD))
+        )
+        records = list(sd.iter_records(data))
+        lines = sd.format_fragments(records, None).splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[1].split(), ["0.001", "-", "-", "-", "-", "-", "-", "0"])
+        text = sd.format_summary("x", sd.summarize(records))
+        self.assertIn("(1 picture datagrams are not type 1 or 6 fragments)", text)
+
+
 class FrameTests(unittest.TestCase):
     def frames(self, frames: list[list[bytes]]) -> list[sd.Frame]:
         return analyze(frame_dump(frames)).frames
