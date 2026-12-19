@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Single color version of the launcher mark for themed icons. The lens is a solid disc with
+    the glint cut out as a hole (even-odd fill).
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M27 54A27 27 0 1 0 81 54A27 27 0 1 0 27 54ZM31 54A23 23 0 1 0 77 54A23 23 0 1 0 31 54Z" />
+    <path
+        android:fillColor="#000000"
+        android:pathData="M65.52 62.5A3.2 3.2 0 1 0 71.92 62.5A3.2 3.2 0 1 0 65.52 62.5ZM50.8 71A3.2 3.2 0 1 0 57.2 71A3.2 3.2 0 1 0 50.8 71ZM36.08 62.5A3.2 3.2 0 1 0 42.48 62.5A3.2 3.2 0 1 0 36.08 62.5ZM36.08 45.5A3.2 3.2 0 1 0 42.48 45.5A3.2 3.2 0 1 0 36.08 45.5ZM50.8 37A3.2 3.2 0 1 0 57.2 37A3.2 3.2 0 1 0 50.8 37ZM65.52 45.5A3.2 3.2 0 1 0 71.92 45.5A3.2 3.2 0 1 0 65.52 45.5Z" />
+    <path
+        android:fillColor="#000000"
+        android:fillType="evenOdd"
+        android:pathData="M44 54A10 10 0 1 0 64 54A10 10 0 1 0 44 54ZM54.4 50.5A2.6 2.6 0 1 0 59.6 50.5A2.6 2.6 0 1 0 54.4 50.5Z" />
+</vector>

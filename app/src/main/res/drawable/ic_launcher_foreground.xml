@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-    Provisional "E" monogram for Endope, on the 108 dp adaptive icon canvas.
-    The mark spans x 38..70 and y 30..78, inside the 66 dp safe zone (21..87).
-    The same drawable feeds the monochrome (themed icon) layer, so swapping the
-    branding only means replacing this one file.
+    Launcher icon mark: the scope's lens head seen from the front (white bezel ring, six LEDs,
+    dark lens with a glint) on the 108 dp adaptive canvas. The mark spans 25..83, inside the
+    66 dp safe zone (21..87). The Connect screen reuses this drawable as its illustration.
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
@@ -12,5 +11,15 @@
     android:viewportHeight="108">
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M38,30 H70 V39 H47 V49.5 H64 V58.5 H47 V69 H70 V78 H38 Z" />
+        android:fillType="evenOdd"
+        android:pathData="M27 54A27 27 0 1 0 81 54A27 27 0 1 0 27 54ZM31 54A23 23 0 1 0 77 54A23 23 0 1 0 31 54Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M65.52 62.5A3.2 3.2 0 1 0 71.92 62.5A3.2 3.2 0 1 0 65.52 62.5ZM50.8 71A3.2 3.2 0 1 0 57.2 71A3.2 3.2 0 1 0 50.8 71ZM36.08 62.5A3.2 3.2 0 1 0 42.48 62.5A3.2 3.2 0 1 0 36.08 62.5ZM36.08 45.5A3.2 3.2 0 1 0 42.48 45.5A3.2 3.2 0 1 0 36.08 45.5ZM50.8 37A3.2 3.2 0 1 0 57.2 37A3.2 3.2 0 1 0 50.8 37ZM65.52 45.5A3.2 3.2 0 1 0 71.92 45.5A3.2 3.2 0 1 0 65.52 45.5Z" />
+    <path
+        android:fillColor="#4C0519"
+        android:pathData="M44 54A10 10 0 1 0 64 54A10 10 0 1 0 44 54Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54.4 50.5A2.6 2.6 0 1 0 59.6 50.5A2.6 2.6 0 1 0 54.4 50.5Z" />
 </vector>
