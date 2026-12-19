@@ -24,6 +24,7 @@ import time
 import unittest
 from collections.abc import Callable
 from pathlib import Path
+from unittest import mock
 
 import mock_cam as mc
 import suear_dump as sd
@@ -44,6 +45,23 @@ def reply_fields(reply: bytes) -> tuple[bytes, int, int, int, bytes]:
     """Magic, seq, cmd, status, payload of a reply."""
     magic, seq, cmd, _flag, status, length = struct.unpack_from("<4sHHBBH", reply)
     return magic, seq, cmd, status, reply[12 : 12 + length]
+
+
+class ForgetfulSocket:
+    """Wraps a socket and fails the first recvfrom with OSError, like a socket error mid-run."""
+
+    def __init__(self, real: socket.socket) -> None:
+        self.real = real
+        self.failed = False
+
+    def recvfrom(self, size: int) -> tuple[bytes, tuple[str, int]]:
+        if not self.failed:
+            self.failed = True
+            raise OSError("simulated receive error")
+        return self.real.recvfrom(size)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self.real, name)
 
 
 def receive_all(receiver: socket.socket) -> list[bytes]:
@@ -143,6 +161,73 @@ class CommandTests(unittest.TestCase):
         )
 
 
+class ServingTests(unittest.TestCase):
+    def make(self, **kw: object) -> mc.MockCamera:
+        camera = mc.MockCamera(info_port=0, video_port=0, **kw)
+        self.addCleanup(camera.stop)
+        return camera
+
+    def test_failed_bind_closes_its_socket(self) -> None:
+        """A bind that fails does not leave the socket it opened behind."""
+        created: list[socket.socket] = []
+
+        class Recording(socket.socket):
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+        taken = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(taken.close)
+        taken.bind(("127.0.0.1", 0))
+        with (
+            mock.patch.object(mc.socket, "socket", Recording),
+            self.assertRaises(OSError),
+        ):
+            mc.MockCamera(info_port=taken.getsockname()[1], video_port=0)
+        self.assertEqual(len(created), 1)
+        self.assertEqual(created[0].fileno(), -1)  # closed
+
+    def test_serving_survives_a_socket_error(self) -> None:
+        """An OSError while receiving is skipped, and the next request is still answered."""
+        camera = self.make()
+        camera._info = ForgetfulSocket(camera._info)  # type: ignore[assignment]
+        camera.start()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.settimeout(2)
+            client.sendto(request(mc.CMD_DEVINFO), ("127.0.0.1", camera.info_port))
+            reply, _ = client.recvfrom(4096)
+        self.assertEqual(reply_fields(reply)[3], mc.STATUS_OK)
+
+    def test_status_ack_is_counted_only_when_it_is_one(self) -> None:
+        """Only a 12 byte datagram with the command magic and byte 8 cleared counts as an ack."""
+        camera = self.make()
+        good = mc.CMD_MAGIC + struct.pack("<HHBBH", 1, mc.CMD_STATUS, 0, 0, 0)
+        camera._count_ack(good)
+        self.assertEqual(camera.status_acks_received, 1)
+        not_acks = {
+            "too long": good + b"\x00",
+            "too short": good[:11],
+            "wrong magic": b"\x00\x00\x00\x00" + good[4:],
+            "byte 8 set": good[:8] + b"\x01" + good[9:],
+        }
+        for name, data in not_acks.items():
+            with self.subTest(name):
+                camera._count_ack(data)
+                self.assertEqual(camera.status_acks_received, 1)
+
+    def test_open_video_asks_for_a_resume_only_while_silent(self) -> None:
+        """A repeated open video is a keepalive while streaming, and a resume request once the mock went silent."""
+        camera = self.make()
+        open_request = request(mc.CMD_OPEN_VIDEO, struct.pack("<HH", 5000, 0))
+        source = ("127.0.0.1", 40000)
+        camera.handle_command(open_request, source, "video")
+        camera.handle_command(open_request, source, "video")  # a keepalive
+        self.assertFalse(camera._resume_requested)
+        camera._silent = True
+        camera.handle_command(open_request, source, "video")
+        self.assertTrue(camera._resume_requested)
+
+
 class FrameTests(unittest.TestCase):
     def test_accelerometer_word_matches_the_documented_layout(self) -> None:
         """x=-4, y=58, z=-31 packs to the value computed by hand from docs/protocol.md."""
@@ -224,6 +309,8 @@ class FrameTests(unittest.TestCase):
             "fps": {"fps": 0},
             "fragment too big for the client's buffer": {"fragment_bytes": 4090},
             "more than 255 fragments per frame": {"fragment_bytes": 50},
+            "empty fragments": {"fragment_bytes": 0},
+            "negative battery": {"battery": -1},
             "negative drop": {"drop_every": -1},
             "bad drop-which": {"drop_which": "first"},
             "bad byte4": {"byte4": "index"},

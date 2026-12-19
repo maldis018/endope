@@ -346,6 +346,32 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(s.byte4_last, {3: 5})
         self.assertEqual(s.byte4_other, {0: 9})
 
+    def test_header_only_dump_summarizes_to_nothing(self) -> None:
+        """A dump with no records gives an empty summary and exit 0, not an IndexError."""
+        s = analyze(file_header())
+        self.assertEqual((s.records, s.duration_s, s.frames, s.gaps), (0, 0.0, [], []))
+        text = sd.format_summary("x", s)
+        self.assertIn("duration: 0.000 s, 0 datagrams", text)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "empty.sdump"
+            path.write_bytes(file_header())
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = sd.main(["summary", str(path)])
+            self.assertEqual(code, 0)
+
+    def test_frames_completing_at_the_same_instant_have_no_rate(self) -> None:
+        """Two complete frames with equal timestamps give no fps instead of dividing by zero."""
+        data = frame_dump(
+            [
+                [fragment(0, 1, last=1, data=JPEG_HEAD)],
+                [fragment(1, 2, last=1, data=JPEG_HEAD)],
+            ],
+            step_us=0,
+        )
+        s = analyze(data)
+        self.assertEqual(len(s.complete_frames), 2)
+        self.assertIsNone(s.fps)
+
     def test_fps_needs_two_complete_frames(self) -> None:
         """With fewer than two complete frames there is no rate to report."""
         s = analyze(
