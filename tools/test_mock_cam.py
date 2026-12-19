@@ -307,7 +307,9 @@ class EndToEndTests(unittest.TestCase):
 
     def test_summary_matches_what_the_mock_sent(self) -> None:
         """Frames, dropped frames, fragments and status packets in the dump equal the mock's counters; -P prints progress."""
-        camera = mc.MockCamera(fps=30, max_frames=36, drop_every=4, status_interval=0.5)
+        camera = mc.MockCamera(
+            fps=30, max_frames=36, drop_every=4, status_interval=0.5, status_acks=True
+        )
         code, stderr, records = self.run_client(
             camera, lambda _: camera.finished.is_set(), "-N", "-P", "1"
         )
@@ -324,6 +326,9 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual({st.battery for st in s.statuses}, {52})
         self.assertEqual(s.counts[(sd.CH_INFO, sd.DIR_SENT)], 1)
         self.assertEqual(s.counts[(sd.CH_VIDEO, sd.DIR_SENT)], 1)
+        # Each status push asked for an ack; the client sent one and dumped it.
+        self.assertEqual(camera.status_acks_received, camera.status_sent)
+        self.assertEqual(s.counts[(sd.CH_STATUS, sd.DIR_SENT)], camera.status_sent)
         self.assertIn("progress: 1.", stderr)
         # The client's own counts agree with the dump's.
         self.assertIn(f"{len(s.complete_frames)} frame(s) saved", stderr)
@@ -406,8 +411,9 @@ class EndToEndTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("sh"), "needs sh to set a file size limit")
     def test_dump_that_fails_mid_run_is_an_error(self) -> None:
         """A write that fails after the capture started stops the run and the exit status is nonzero."""
-        # ulimit -f 1 caps files at 512 bytes; SIGXFSZ is ignored so write() returns EFBIG instead.
-        wrapper = ["sh", "-c", 'trap "" XFSZ; ulimit -f 1; exec "$@"', "sh"]
+        # ulimit -f 100 caps files at 51200 bytes, room for a couple of frames
+        # first; SIGXFSZ is ignored so write() returns EFBIG instead.
+        wrapper = ["sh", "-c", 'trap "" XFSZ; ulimit -f 100; exec "$@"', "sh"]
         with tempfile.TemporaryDirectory() as d:
             started = time.monotonic()
             done = self.run_failing_dump(wrapper, str(Path(d) / "cap.sdump"))
@@ -415,8 +421,22 @@ class EndToEndTests(unittest.TestCase):
             size = (Path(d) / "cap.sdump").stat().st_size
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertIn("raw dump: write failed: File too large", done.stderr)
-        self.assertLessEqual(size, 512)
+        self.assertLessEqual(size, 51200)
         self.assertLess(elapsed, 2.5)  # stopped on the failure, not at -t 3
+
+    def test_progress_interval_must_be_positive(self) -> None:
+        """-P with zero or a non-number is a usage error, not a progress line every loop."""
+        for value in ("0", "-3", "soon"):
+            with self.subTest(value):
+                done = subprocess.run(
+                    [self.client, "-i", "127.0.0.1", "-P", value],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertIn("-P needs a positive number", done.stderr)
 
     def test_sigint_ends_the_run_with_a_complete_dump(self) -> None:
         """Ctrl+C stops the client cleanly (exit 0) and the dump parses to its last whole record."""

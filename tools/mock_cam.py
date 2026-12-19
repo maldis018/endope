@@ -187,6 +187,7 @@ class MockCamera:
         status_interval: float = 4.0,
         battery: int = 52,
         byte4: str = "last-count",
+        status_acks: bool = False,
         replay: list[suear_dump.Record] | None = None,
         verbose: bool = False,
     ) -> None:
@@ -222,6 +223,7 @@ class MockCamera:
         self.status_interval = status_interval
         self.battery = battery
         self.byte4 = byte4
+        self.status_acks = status_acks
         self.replay = replay
         self.verbose = verbose
 
@@ -229,6 +231,7 @@ class MockCamera:
         self.frames_dropped = 0
         self.fragments_sent = 0
         self.status_sent = 0
+        self.status_acks_received = 0
         self.open_video_requests = 0
         self.finished = threading.Event()
 
@@ -315,7 +318,7 @@ class MockCamera:
         return build_reply(data, STATUS_OK)
 
     def _serve(self) -> None:
-        socks = {self._info: "info", self._video: "video"}
+        socks = {self._info: "info", self._video: "video", self._out: "ack"}
         while not self._stop.is_set():
             ready, _, _ = select.select(list(socks), [], [], 0.1)
             for sock in ready:
@@ -323,9 +326,17 @@ class MockCamera:
                     data, source = sock.recvfrom(4096)
                 except OSError:
                     continue
+                if socks[sock] == "ack":
+                    self._count_ack(data)
+                    continue
                 reply = self.handle_command(data, source, socks[sock])
                 if reply is not None:
                     sock.sendto(reply, source)
+
+    def _count_ack(self, data: bytes) -> None:
+        """Count a client's ack of a status push: the 12 byte header with byte 8 cleared."""
+        if len(data) == 12 and data[:4] == CMD_MAGIC and data[8] == 0:
+            self.status_acks_received += 1
 
     # Streaming
 
@@ -335,7 +346,13 @@ class MockCamera:
             bytes([0x01]) + struct.pack("<H", value) + bytes([0x01]) + b"\x00" * 13
         )
         header = CMD_MAGIC + struct.pack("<HH", self.status_sent & 0xFFFF, CMD_STATUS)
-        return header + bytes([0, 0]) + struct.pack("<H", len(payload)) + payload
+        ack_requested = int(self.status_acks)
+        return (
+            header
+            + bytes([ack_requested, 0])
+            + struct.pack("<H", len(payload))
+            + payload
+        )
 
     def _fragments(self, frame_no: int) -> list[bytes]:
         jpeg = build_jpeg(frame_no, self.frame_bytes)
@@ -506,7 +523,8 @@ class MockCamera:
             )
         return (
             f"{self.frames_sent} frames sent ({self.frames_dropped} with an omitted fragment), "
-            f"{self.fragments_sent} fragments, {self.status_sent} status packets"
+            f"{self.fragments_sent} fragments, {self.status_sent} status packets "
+            f"({self.status_acks_received} acked)"
         )
 
 
@@ -555,6 +573,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="fragment header byte 4: the fragment count on every fragment, or only on the last (0 elsewhere)",
     )
     parser.add_argument(
+        "--status-acks",
+        action="store_true",
+        help="ask the client to ack each status push (request byte 8 set), and count the acks",
+    )
+    parser.add_argument(
         "--replay",
         type=Path,
         metavar="DUMP",
@@ -586,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
             status_interval=args.status_interval,
             battery=args.battery,
             byte4=args.byte4,
+            status_acks=args.status_acks,
             replay=replay,
             verbose=not args.quiet,
         )
