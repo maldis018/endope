@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Brand pink from assets/icon.svg. Used by the launcher icon and the Connect screen illustration. -->
+    <color name="ic_launcher_background">#db2777</color>
+</resources>
