@@ -149,3 +149,31 @@ Software only. The app crops each JPEG square, optionally rotates it by the acce
 - About 6% of frames are dropped to missing fragments (11 of roughly 170 in 10 seconds), which looks like Wi-Fi loss.
 - The meaning of type-6 extra bytes (the app has gyro/angle "rotation" features).
 - Whether the license exchange matters to the camera (it looks client-side only).
+
+## Raw dump format
+
+`suear_snap -R <path>` records every UDP datagram the client sends or receives, in the order they happen, so a run can be analyzed or replayed later (`tools/suear_dump.py`, `tools/mock_cam.py --replay`). The Kotlin `:protocol` tests will parse the same files, so this format is a contract. All integers are little-endian.
+
+File header, 16 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | magic `SUEARDMP` (ASCII) |
+| 8 | 4 | u32 format version, currently 1 |
+| 12 | 4 | u32 reserved, written as 0; readers ignore it |
+
+Then any number of records, each a 12-byte record header followed by the datagram:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | u64 timestamp in microseconds from `CLOCK_MONOTONIC`, relative to the client's start |
+| 8 | 1 | u8 channel: 0 = picture socket, 1 = status socket (10007), 2 = info port (10005), 3 = video command port (10006) |
+| 9 | 1 | u8 direction: 0 = received by the client, 1 = sent by the client |
+| 10 | 2 | u16 payload length n |
+| 12 | n | the UDP payload, exactly as on the wire |
+
+Notes:
+
+- Channels 2 and 3 hold the command requests the client sends (including each retry) and every datagram that comes back on the same socket, matching or not. Channel 1 holds status pushes and the 12-byte acks the client sends for them. Channel 0 holds every datagram on the picture socket, including types other than 1 and 6.
+- Each record is written with a single `write()`, and the client stops cleanly on SIGINT, SIGTERM and SIGHUP, so a capture stopped over `adb shell` is complete up to its last whole record. A reader treats bytes that do not make a whole record as an error.
+- A dump of a 10 minute run is large (about 18 KB per frame at 17 fps, roughly 180 MB).
