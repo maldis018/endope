@@ -293,8 +293,9 @@ class EndToEndTests(unittest.TestCase):
         camera: mc.MockCamera,
         until: Callable[[str], bool],
         *flags: str,
+        stop_signal: int = signal.SIGINT,
     ) -> tuple[int, str, list[sd.Record]]:
-        """Run the client against the camera until ``until(stderr so far)``, then stop it with SIGINT.
+        """Run the client against the camera until ``until(stderr so far)``, then stop it with ``stop_signal``.
 
         Stopping on a condition, not on -t, keeps each run as short as the
         scenario. Returns the exit status, stderr and the parsed dump.
@@ -316,8 +317,8 @@ class EndToEndTests(unittest.TestCase):
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline and not until("".join(lines)):
                 time.sleep(0.05)
-            time.sleep(0.3)  # let the client drain its socket
-            proc.send_signal(signal.SIGINT)
+            time.sleep(0.15)  # let the client drain its socket
+            proc.send_signal(stop_signal)
             proc.wait(timeout=5)
             reader.join(timeout=2)
             proc.stderr.close()
@@ -326,16 +327,16 @@ class EndToEndTests(unittest.TestCase):
         return proc.returncode, "".join(lines), sd.read_dump(dump)
 
     def test_summary_matches_what_the_mock_sent(self) -> None:
-        """Frames, dropped frames, fragments and status packets in the dump equal the mock's counters; -P prints progress."""
+        """Frames, dropped frames, fragments, status packets and acks in the dump equal what the mock sent."""
         camera = mc.MockCamera(
-            fps=30, max_frames=36, drop_every=4, status_interval=0.5, status_acks=True
+            fps=30, max_frames=24, drop_every=4, status_interval=0.25, status_acks=True
         )
         code, stderr, records = self.run_client(
-            camera, lambda _: camera.finished.is_set(), "-N", "-P", "1"
+            camera, lambda _: camera.finished.is_set(), "-N"
         )
         self.assertEqual(code, 0, stderr)
         s = sd.summarize(records)
-        self.assertEqual(camera.frames_dropped, 9)
+        self.assertEqual(camera.frames_dropped, 6)
         self.assertEqual(len(s.dropped_frames), camera.frames_dropped)
         self.assertEqual(
             len(s.complete_frames), camera.frames_sent - camera.frames_dropped
@@ -358,7 +359,22 @@ class EndToEndTests(unittest.TestCase):
             if r.direction == sd.DIR_SENT and r.channel in (sd.CH_INFO, sd.CH_VIDEO)
         }
         self.assertEqual(sent_cmd, {sd.CH_INFO: 0x01, sd.CH_VIDEO: 0x04})
-        # The -P line carries the live counters.
+        # The client's own counts agree with the dump's.
+        self.assertIn(f"{len(s.complete_frames)} frame(s) saved", stderr)
+        self.assertEqual(stderr.count("dropped frame"), camera.frames_dropped)
+
+    def test_progress_line_counts_frames_dropped_and_status(self) -> None:
+        """The -P line carries live counters, and counts a frame that lost its last fragment as dropped."""
+        camera = mc.MockCamera(
+            fps=30, max_frames=36, drop_every=4, drop_which="last", status_interval=0.5
+        )
+        code, stderr, records = self.run_client(
+            camera, lambda _: camera.finished.is_set(), "-P", "1"
+        )
+        self.assertEqual(code, 0, stderr)
+        # The client never saw a last fragment to complain at, so it logs no dropped frame...
+        self.assertNotIn("dropped frame", stderr)
+        # ...but the progress line counts them, as does the dump.
         progress = re.findall(
             r"progress: ([\d.]+)s, (\d+) frames, (\d+) dropped, (\d+) status packets, ([\d.]+)s since last frame",
             stderr,
@@ -366,24 +382,8 @@ class EndToEndTests(unittest.TestCase):
         self.assertTrue(progress, stderr)
         _, frames, dropped, statuses, _ = progress[-1]
         self.assertGreater(int(frames), 10)
-        self.assertGreater(int(dropped), 0)
+        self.assertGreaterEqual(int(dropped), 5)
         self.assertGreaterEqual(int(statuses), 1)
-        # The client's own counts agree with the dump's.
-        self.assertIn(f"{len(s.complete_frames)} frame(s) saved", stderr)
-        self.assertEqual(stderr.count("dropped frame"), camera.frames_dropped)
-
-    def test_progress_counts_frames_that_lose_their_last_fragment(self) -> None:
-        """A frame whose last fragment never arrives still counts as dropped in the -P line."""
-        camera = mc.MockCamera(fps=30, max_frames=36, drop_every=4, drop_which="last")
-        code, stderr, records = self.run_client(
-            camera, lambda _: camera.finished.is_set(), "-P", "1"
-        )
-        self.assertEqual(code, 0, stderr)
-        self.assertNotIn(
-            "dropped frame", stderr
-        )  # the client never saw a last fragment to complain at
-        last = re.findall(r"progress: [\d.]+s, (\d+) frames, (\d+) dropped", stderr)[-1]
-        self.assertGreaterEqual(int(last[1]), 5)
         self.assertEqual(
             len(sd.summarize(records).dropped_frames), camera.frames_dropped
         )
@@ -493,17 +493,19 @@ class EndToEndTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 2, done.stderr)
                 self.assertIn("-P needs a positive number", done.stderr)
 
-    def test_sigint_ends_the_run_with_a_complete_dump(self) -> None:
-        """Ctrl+C stops the client cleanly (exit 0) and the dump parses to its last whole record."""
-        camera = mc.MockCamera(fps=30)
-        code, stderr, records = self.run_client(
-            camera, lambda _: camera.frames_sent >= 20
-        )
-        self.assertEqual(code, 0, stderr)
-        self.assertIn("stopped by signal", stderr)
-        s = sd.summarize(records)
-        self.assertGreaterEqual(len(s.complete_frames), 19)
-        self.assertEqual(len(s.dropped_frames), 0)
+    def test_stop_signals_end_the_run_with_a_complete_dump(self) -> None:
+        """SIGINT, SIGTERM and SIGHUP stop the client cleanly (exit 0) with a dump that parses whole."""
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=sig.name):
+                camera = mc.MockCamera(fps=30)
+                code, stderr, records = self.run_client(
+                    camera, lambda _, c=camera: c.frames_sent >= 6, stop_signal=sig
+                )
+                self.assertEqual(code, 0, stderr)
+                self.assertIn("stopped by signal", stderr)
+                s = sd.summarize(records)
+                self.assertGreaterEqual(len(s.complete_frames), 5)
+                self.assertEqual(len(s.dropped_frames), 0)
 
 
 if __name__ == "__main__":
