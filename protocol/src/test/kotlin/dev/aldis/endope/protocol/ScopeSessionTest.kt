@@ -192,15 +192,31 @@ internal class ScopeSessionTest {
     }
 
     @Test
-    fun `a camera that answers but sends no video stays Connecting and is asked again`() = runBlocking {
-        Rig().use { rig ->
-            rig.camera.streamOnOpenVideo = false
-            rig.session.start()
-            eventually("devinfo re-run after reconnectAfter") { rig.camera.commandsOf(Cmd.DEVINFO).size >= 2 }
-            eventually("open video after it") { rig.camera.commandsOf(Cmd.OPEN_VIDEO).last().atNanos > rig.camera.commandsOf(Cmd.DEVINFO)[1].atNanos }
-            assertEquals(listOf<SessionState>(SessionState.Idle, SessionState.Connecting), rig.states.map { it.first })
+    fun `a camera that answers but sends no video gets open video again, then Reconnecting, then recovers`() =
+        runBlocking {
+            Rig().use { rig ->
+                rig.camera.streamOnOpenVideo = false
+                rig.session.start()
+                rig.awaitState(SessionState.Reconnecting)
+                val reconnectingAt = rig.states.last { it.first == SessionState.Reconnecting }.second
+                val opens = rig.camera.commandsOf(Cmd.OPEN_VIDEO).map { it.atNanos }
+                val firstOpen = opens.first()
+                assertTrue(reconnectingAt - firstOpen >= reconnectAfter.inWholeNanoseconds, "reconnected too early")
+                val resent = opens.drop(1).firstOrNull { it < reconnectingAt }
+                assertNotNull(resent, "no open video re-sent before Reconnecting")
+                assertTrue(resent - firstOpen >= resendAfter.inWholeNanoseconds, "re-sent too early")
+                eventually("devinfo re-run") {
+                    rig.camera.commandsOf(Cmd.DEVINFO).any { it.atNanos > reconnectingAt }
+                }
+
+                rig.camera.streamOnOpenVideo = true
+                rig.awaitState(SessionState.Streaming)
+                assertEquals(
+                    listOf(SessionState.Idle, SessionState.Connecting, SessionState.Reconnecting, SessionState.Streaming),
+                    rig.states.map { it.first },
+                )
+            }
         }
-    }
 
     @Test
     fun `frames coming back during Reconnecting end the devinfo retries`() = runBlocking {

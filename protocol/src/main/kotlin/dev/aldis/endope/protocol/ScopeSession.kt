@@ -44,7 +44,10 @@ public sealed interface SessionState {
     /** Frames are arriving. */
     public data object Streaming : SessionState
 
-    /** No frame for [SessionConfig.reconnectAfter]; the session is re-running device info and open video. */
+    /**
+     * No frame for [SessionConfig.reconnectAfter] since the last frame, or since open video was sent when no frame came
+     * yet; the session is re-running device info and open video.
+     */
     public data object Reconnecting : SessionState
 
     /**
@@ -68,7 +71,8 @@ public fun interface SocketFactory {
  * @property ledOnConnect send LED on during the first connect. Reconnects don't send it, so an LED the user turned
  *   off with [ScopeSession.setLed] stays off.
  * @property resendAfter re-send open video when no frame arrived for this long.
- * @property reconnectAfter move to [SessionState.Reconnecting] when no frame arrived for this long.
+ * @property reconnectAfter move to [SessionState.Reconnecting] when no frame arrived for this long (counted from open
+ *   video until the first frame).
  * @property commandTimeout how long to wait for the reply to one try of a command.
  * @property commandRetries how many tries a command gets before it counts as unanswered.
  * @throws IllegalArgumentException when a duration is not positive or [commandRetries] is under 1, since either
@@ -116,10 +120,10 @@ private val MAX_WATCHDOG_TICK = 250.milliseconds
  *
  * Connecting binds the picture socket (ephemeral) and the status socket ([CameraAddress.statusPort]), then sends
  * device info until the camera answers, LED on when [SessionConfig.ledOnConnect], and open video with the picture
- * port. The state becomes [SessionState.Streaming] when the first frame completes. A watchdog re-sends open video after
- * [SessionConfig.resendAfter] without a frame, and after [SessionConfig.reconnectAfter] moves to
- * [SessionState.Reconnecting] and re-runs device info and open video until the camera speaks again. Status pushes
- * update [battery] and are acked when their byte 8 is set.
+ * port. The state becomes [SessionState.Streaming] when the first frame completes. Once open video has been sent, a
+ * watchdog re-sends it after [SessionConfig.resendAfter] without a frame, and after [SessionConfig.reconnectAfter] moves
+ * Connecting or Streaming to [SessionState.Reconnecting] and re-runs device info and open video until the camera speaks
+ * again. Status pushes update [battery] and are acked when their byte 8 is set.
  *
  * Blocking socket work runs on [Dispatchers.IO] in coroutines launched in [scope]. Cancelling [scope] closes every
  * socket and leaves the state [SessionState.Idle]. All members are safe to call from any thread.
@@ -383,7 +387,10 @@ public class ScopeSession(
                 val now = System.nanoTime()
                 val quietFor = now - lastActivityAt
                 if (quietFor >= reconnectNanos) {
-                    transition({ it == SessionState.Streaming }, SessionState.Reconnecting)
+                    transition(
+                        { it == SessionState.Streaming || it == SessionState.Connecting },
+                        SessionState.Reconnecting,
+                    )
                     reconnect(picturePort)
                     lastActivityAt = System.nanoTime()
                     lastResendAt = lastActivityAt
