@@ -25,7 +25,7 @@ Duration and datagram counts (`suear_dump.py summary`):
 
 Picture fragments: all 2121 are type 1 with flags 0x01 and a 16-byte header, 640 x 480 in the header (the JPEGs are 480 x 480). Byte 4 is 0 on all 1928 non-last fragments and 11 on all 193 last fragments. Every non-last fragment carries 1456 payload bytes. The accelerometer word at +6 is `0x00605e44` in every fragment (x=6, y=23, z=-68).
 
-Frames: 194 frame runs (frame ids 189 to 255 and 0 to 126, each id once, in order), 188 complete and 6 dropped, 19.59 complete frames per second. Every complete frame has 11 fragments and between 15,260 and 15,548 data bytes. A complete frame starts `FF D8`, ends `FF D9` plus a 5-byte trailer (a zero byte, then the JPEG length as a little-endian u32), and decodes to 480 x 480.
+Frames: 194 frame runs (frame ids 189 to 255 and 0 to 126, each id once, in order), 188 complete and 6 dropped, 19.59 complete frames per second. Every complete frame has 11 fragments and between 15,260 and 15,548 data bytes. A complete frame starts `FF D8`, ends `FF D9` plus a 5-byte trailer (a zero byte, then the JPEG length as a little-endian u32), and decodes to 480 x 480. One frame, id 56, decodes with libjpeg-turbo's warning "Corrupt JPEG data: 1 extraneous bytes before marker 0xd9" (checked with `djpeg` on the data minus the trailer; it still decodes, and its trailer length matches). A test that decodes assembled frames should be lenient, not assert a warning-free decode of every frame.
 
 | Frame id | First fragment at | Fragments received | Why it is not complete |
 |---|---|---|---|
@@ -42,6 +42,6 @@ Status (channel 1, all received): 7 packets at 0.079, 1.576, 3.044, 4.545, 6.044
 
 Commands:
 
-- Devinfo request (channel 2, sent at 0.000494 s): 12 bytes, `ee ff ee ff a9 db 01 00 01 00 00 00` (sequence 0xdba9). Reply (received at 0.027598 s): 140 bytes, same sequence, status 0, payload length 0x80. The payload is `01`, then `YPC\0`, `BK7231U-XRH-X6\0`, `wifi disconne` (cut short), `BK7231U-XRH-X6\0`, `wifi disconnected` (no terminator), `V10\0`, `BK7231U-XRH-Suear-1b0b\0`, zero padding, and the MAC tail `44 73 07 27 a1 9f` at the end. The flags byte at +0x7c is 0.
+- Devinfo request (channel 2, sent at 0.000494 s): 12 bytes, `ee ff ee ff a9 db 01 00 01 00 00 00` (sequence 0xdba9). Reply (received at 0.027598 s): 140 bytes, same sequence, status 0, payload length 0x80. The payload is `01`, then `YPC\0`, `BK7231U-XRH-X6\0`, `wifi disconne` (cut short), `BK7231U-XRH-X6\0`, `wifi disconnected` (no terminator), `V10\0`, `BK7231U-XRH-Suear-1b0b\0`, zero padding, then the MAC `44 73 07 27 a1 9f` at payload offsets +0x71 to +0x76, then the 9 bytes `01 00 12 01 00 00 00 00 00` (+0x77 to +0x7f). Within those, +0x78 is 0x00 (it looks like the battery byte, 0x00 at 0%) and the flags byte at +0x7c is 0x00.
 - Open video request (channel 3, sent at 0.028960 s): 16 bytes, `ee ff ee ff aa db 04 00 01 00 02 00 25 d4 00 00` (sequence 0xdbaa, picture port 0xd425 = 54309). Reply (received at 0.038763 s): 12 bytes, `ee ff ee ff aa db 04 00 01 00 00 00`, status 0.
 - The first picture datagram arrives at 0.044172 s; the last record in the file is a picture datagram at 9.697904 s.

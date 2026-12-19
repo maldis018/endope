@@ -56,7 +56,7 @@ Picture fragment header (`pic_handle_V1` / `pic_handle_V6`, both inside 0x126998
 | 1 | 1 | packet sequence, increments across fragments; a gap drops the frame |
 | 2 | 1 | frame id |
 | 3 | 1 | 1 on the last fragment of a frame |
-| 4 | 1 | fragment count for the frame: 0 on every fragment except the last, where it is the number of fragments in the frame (not an index; see "Phase 0 results") |
+| 4 | 1 | fragment count for the frame: 0 on every fragment except the last, where it was the number of fragments in the frame on every LED-off frame seen (not an index; one-lower exceptions at LED on, see "Phase 0 results") |
 | 5 | 1 | flags (bit 0, bits 1-2, bit 3 = a u32 at +6 is valid) |
 | 6 | 4 | u32, probably a timestamp |
 | 10 | 2 | 2 bytes of the device MAC ("gMac") |
@@ -135,7 +135,7 @@ Software only. The app crops each JPEG square, optionally rotates it by the acce
 
 ## Observed (2026-12-09)
 
-- Devinfo reply payload (0x80 bytes) starts with `01`, then the strings `YPC`, `BK7231U-XRH-X6` (a Beken BK7231U Wi-Fi SoC), `wifi disconnected`, `V10`, `BK7231U-XRH-Suear-1b0b`, then the MAC `44:73:07:27:a1:9f` near the end. Not every string is null-terminated: in the 2026-12-19 raw dump the bytes read `YPC\0 BK7231U-XRH-X6\0 wifi disconne BK7231U-XRH-X6\0 wifi disconnected V10\0 BK7231U-XRH-Suear-1b0b\0`, so the Wi-Fi state is cut short once, runs straight into `V10` once, and `BK7231U-XRH-X6` appears twice. A parser should not rely on NUL splitting. Byte +0x7c bit 5 was not set, so open video carried only the picture port.
+- Devinfo reply payload (0x80 bytes) starts with `01`, then the strings `YPC`, `BK7231U-XRH-X6` (a Beken BK7231U Wi-Fi SoC), `wifi disconnected`, `V10`, `BK7231U-XRH-Suear-1b0b`, then the MAC `44:73:07:27:a1:9f` at payload +0x71 to +0x76 (followed by 9 more bytes, `01 00 12 01 00 00 00 00 00`, the flags byte +0x7c among them). Not every string is null-terminated: in the 2026-12-19 raw dump the bytes read `YPC\0 BK7231U-XRH-X6\0 wifi disconne BK7231U-XRH-X6\0 wifi disconnected V10\0 BK7231U-XRH-Suear-1b0b\0`, so the Wi-Fi state is cut short once, runs straight into `V10` once, and `BK7231U-XRH-X6` appears twice. A parser should not rely on NUL splitting. Byte +0x7c bit 5 was not set, so open video carried only the picture port.
 - Open video reply: `ee ff ee ff <seq> 04 00 01 00 00 00`, status 0.
 - Video arrives as type-1 fragments, 13 per frame, about 18 KB per frame (the count varies with the scene and the LED; see "Phase 0 results"). Example header: `01 0f 48 00 00 01 02 fc 50 00 a1 9f 80 02 e0 01`: seq 0x0f, frame 0x48, not last, flags 0x01, u32 0x0050fc02, MAC tail `a1 9f`, width 640, height 480.
 - The decoded JPEG is 480x480, although the header says 640x480.
@@ -148,10 +148,10 @@ Sources: two raw dumps taken on the phone with the LED off and the scope battery
 ### Header byte 4 and frame assembly
 
 - Byte 4 is 0 on every non-last fragment (5740 of 5740 in `p0_30s`) and the frame's fragment count on the last one. It is a count, not an index.
-- It is the number of fragments the camera made for the frame, not the number it managed to send or the number that arrived: on all 553 complete frames it equals the fragment count and the packet-sequence span, and on the 38 frames that lost a middle fragment the sequence span from the first to the last fragment still equals byte 4 (for example 9 sent, 8 received, byte 4 = 9). Frames of 8, 9 and 10 fragments are really smaller frames, not frames that lost fragments early.
+- In both LED-off dumps it is the number of fragments the frame was split into, not the number that arrived: on all 553 complete frames of `p0_30s` it equals the fragment count and the packet-sequence span, and on the 38 frames that lost a middle fragment the sequence span from the first to the last fragment still equals byte 4 (for example 9 in the frame, 8 received, byte 4 = 9). Frames of 8, 9 and 10 fragments are really smaller frames, not frames that lost fragments early. It did not hold on 208 LED-on frames (see the completeness rule below), so it is not guaranteed.
 - What an assembler can rely on: the packet sequence (byte 1) runs on across frame boundaries and is contiguous mod 256 unless a datagram was lost; the frame id (byte 2) goes up by exactly 1 per frame (596 of 596 transitions, no frame ever vanished whole); every non-last fragment carries 1456 payload bytes (a 1472 byte datagram) and the last carries the rest (20 to 1428 bytes); the flags byte was 0x01 and the type 1 on all 6335 picture datagrams (no type 2, 5 or 6 packets, so no audio from this scope in 30 s).
-- Every complete JPEG ended `FF D9` followed by a 5-byte trailer: a zero byte, then the JPEG length (up to and including `FF D9`) as a little-endian u32. It matched on all 741 complete frames of both dumps (the JPEG itself is the data minus those 5 bytes). The decoded size is always 480x480.
-- Suggested completeness rule: contiguous sequence numbers within the frame, the last flag seen, the data starting `FF D8`, and optionally the trailer length matching. Treat a byte 4 mismatch as a counter, not a reason to drop the frame: in the LED-on log, 208 of about 11,800 frames reached the last fragment with contiguous sequence numbers and a JPEG start but one more fragment than byte 4 said (31 counted, byte 4 = 30), and the old client's equality check threw them away. This is the same shape as the "14/13 fragments" frame of 2026-12-09, which was therefore not a double-counted fragment. No LED-off dump shows it (0 of 741), so it is not explained; whether those 208 frames decode is unknown because no raw dump was taken with the LED on.
+- Every complete JPEG ended `FF D9` followed by a 5-byte trailer: a zero byte, then the JPEG length (up to and including `FF D9`) as a little-endian u32. It matched on all 741 complete frames of both dumps (the JPEG itself is the data minus those 5 bytes). The decoded size is always 480x480. Not every frame is clean: frame id 56 of the fixture decodes with libjpeg-turbo's warning "Corrupt JPEG data: 1 extraneous bytes before marker 0xd9" (it still decodes, and its trailer length matches), so decode leniently.
+- Suggested completeness rule: contiguous sequence numbers within the frame, the last flag seen, the data starting `FF D8`, and optionally the trailer length matching. Treat a byte 4 mismatch as a counter, not a reason to drop the frame: in the LED-on log, 208 of about 11,800 frames reached the last fragment with contiguous sequence numbers and a JPEG start but one more fragment than byte 4 said (31 counted, byte 4 = 30), and the old client's equality check threw them away. The "14/13 fragments" frame of 2026-12-09 has the same shape (one more fragment than byte 4, starting `FF D8`), so it probably was not a double-counted fragment either. No LED-off dump shows it (0 of 741), so it is not explained; whether those 208 frames decode is unknown because no raw dump was taken with the LED on.
 
 ### Dropped frames
 
@@ -159,12 +159,12 @@ Sources: two raw dumps taken on the phone with the LED off and the scope battery
 
 - 45 fragments were lost out of 6380 sent (0.71%), almost always one at a time (one gap of 3, the rest single). With about 11 fragments per frame that predicts about 7.5% of frames, which matches, so the loss looks like independent single-packet loss, and the frame drop rate scales with fragments per frame. `p0_fixture`: 4 of 2125 fragments lost (0.19%), 6 of 194 frames dropped (4 loss, 2 start and end).
 - The old client's "k/N fragments" log lines for a mid-frame loss show only the tail after the gap (it restarts counting at the gap), so a lone "1/31" is the last fragment after a loss earlier in the frame, not an assembler losing sync. In the LED-on log, half of the 2706 dropped frames were of that "1/N" form, much more than a uniform loss position would give, so losses there may come in bursts near the end of a frame (not checked; no raw dump).
-- The 2026-12-09 "5 of 13 fragments" frame and "14/13" frame are both explained above.
+- The 2026-12-09 "5 of 13 fragments" frame is ordinary packet loss. The "14/13" frame is the unexplained one-extra-fragment case described under "Header byte 4 and frame assembly" (still an open question).
 
 ### Frame size and rate
 
 - LED off: 11 fragments (about 15 KB) for 480 of 553 complete frames; 8 to 10 fragments for the other 73, all between 24 s and 28 s into the run (smaller JPEGs, presumably a darker or simpler scene). About 20 frames per second sent (597 in 29.8 s), 18.6 complete.
-- LED on: 30 or 31 fragments (about 45 KB; 31 on 2269 and 30 on 437 of the logged drops). About 19.7 frames per second sent (9130 saved plus 2706 dropped in 600 s), 15.2 complete, 22.9% dropped. So the LED roughly triples the frame size and the drop rate.
+- LED on: 30 or 31 fragments (about 45 KB; 31 on 2269 and 30 on 437 of the logged drops). About 19.7 frames per second sent (9130 saved plus 2706 dropped in 600 s), 15.2 complete, 22.9% dropped. So the LED-on run had about three times the fragments per frame and about three times the drop rate. That is a correlation across two different runs (different client, battery falling from 100% to 52% versus a 0% battery, no raw dump for the LED-on run), and the higher drop rate fits the extra fragments per frame (see above) rather than being a separate LED effect. An A/B raw dump with the LED toggled in one session is still needed.
 - On 2026-12-09 it was 13 fragments per frame. Never hard-code the count.
 
 ### Keepalive
@@ -174,7 +174,7 @@ The older client ran 600 s with the LED on and its "no video for 2 s, re-sending
 ### Status
 
 - Interval: 1.5 s (20 packets in `p0_30s`: min 1.471 s, mean 1.499 s, max 1.510 s), not the 4 s seen on 2026-12-09. Both dumps were taken at battery 0%. Whether the faster interval is a low-battery behavior is unknown; recheck on a charged scope. Anything that assumes about 4 s (the plan's "within one status interval") should use the observed interval instead.
-- Payload: 17 bytes, subtype 1 in every packet (no subtype 2, no button events). The u16 was `0x0100`: battery 0%, not charging, sensor ok, low-power-off 0. The scope kept streaming at 0% for the whole capture, so 0% does not mean it is about to switch off. Byte +0x78 of the devinfo reply looks like the same battery byte (0xc8 at 100%, 0x00 at 0%).
+- Payload: 17 bytes, subtype 1 in every packet (no subtype 2, no button events). The u16 was `0x0100`: battery 0%, not charging, sensor ok, low-power-off 0. The scope kept streaming at 0% for the roughly 40 s captured (both dumps); what 0% means, and whether the scope switches itself off, is still open (see Open questions). Byte +0x78 of the devinfo reply looks like the same battery byte (0xc8 at 100%, 0x00 at 0%).
 - Drain: in the 10 minute LED-on run the printed readings went 100, 94, 89, 84, 78, 73, 68, 63, 57, 52 (steps of 5 to 6), so about half the battery in 10 minutes. The owner confirms the scope's battery really drains that fast; the reading is trustworthy enough for the UI. Drain with the LED off has not been measured.
 
 ### Accelerometer
