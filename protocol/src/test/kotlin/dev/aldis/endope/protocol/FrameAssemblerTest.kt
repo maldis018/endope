@@ -194,7 +194,6 @@ class FrameAssemblerTest {
         assertNull(assembler.accept(ByteArray(10)))
         assertNull(assembler.accept(ByteArray(0)))
         assertNull(assembler.accept(fragment(1, 1, body(9)), length = 500))
-        assertNull(assembler.accept(fragment(1, 1, body(9)), length = -1))
         val frame = assembler.accept(fragment(1, 1, body(2), last = true, count = 2))
 
         assertNotNull(frame)

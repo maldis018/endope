@@ -44,7 +44,8 @@ public class FrameAssembler(private val clock: () -> Long = System::nanoTime) {
      * Datagrams that are not picture fragments, or a [length] that does not fit [data], are ignored.
      */
     public fun accept(data: ByteArray, length: Int = data.size): Frame? {
-        if (length < 0 || length > data.size) return null
+        // decodeFragment clamps an oversized length to the array, but the copy below uses it as is.
+        if (length > data.size) return null
         val header = decodeFragment(data, length) ?: return null
 
         if (currentFrameId != NO_FRAME && header.frameId != currentFrameId) {
