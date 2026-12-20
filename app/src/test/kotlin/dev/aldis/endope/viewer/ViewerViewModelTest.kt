@@ -100,9 +100,11 @@ private class FakeSession : ViewerSession {
 private class FakeSessions : SessionFactory {
     val created = mutableListOf<FakeSession>()
     val networks = mutableListOf<Network>()
+    val addresses = mutableListOf<CameraAddress>()
 
     override fun create(network: Network, address: CameraAddress, scope: CoroutineScope): ViewerSession {
         networks += network
+        addresses += address
         return FakeSession().also { created += it }
     }
 }
@@ -142,13 +144,14 @@ class ViewerViewModelTest {
     private val connection = FakeConnection()
     private val sessions = FakeSessions()
     private val pictures = FakePictures()
+    private var activeNetwork: Network? = null
     private val logged = mutableListOf<String>()
 
     private fun TestScope.viewModel() = ViewerViewModel(
         connection = connection,
         sessions = sessions,
         pictures = pictures,
-        activeNetwork = { null },
+        activeNetwork = { activeNetwork },
         log = { message, _ -> logged += message },
         scope = backgroundScope,
         networkHold = 60.seconds,
@@ -358,6 +361,68 @@ class ViewerViewModelTest {
 
         assertEquals(1, connection.probes)
         assertEquals(1, connection.connects)
+    }
+
+    @Test
+    fun `every Connect tap probes again, not only the first`() = runTest {
+        val vm = viewModel()
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+
+        assertEquals(connection.permissions, vm.onConnectTapped())
+        assertEquals(connection.permissions, vm.onConnectTapped())
+
+        assertEquals(2, connection.probes)
+    }
+
+    @Test
+    fun `with a mock camera host a tap uses the active network and asks for nothing`() = runTest {
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = FakeNetwork(7)
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+
+        assertEquals(emptyList(), vm.onConnectTapped())
+        vm.onStart()
+        runCurrent()
+
+        assertEquals(0, connection.probes)
+        assertEquals(0, connection.connects)
+        assertEquals(listOf<Network>(FakeNetwork(7)), sessions.networks)
+        assertEquals("10.0.2.2", sessions.addresses.single().host)
+    }
+
+    @Test
+    fun `with a mock camera host and no active network a tap reports Wi-Fi off`() = runTest {
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = null
+
+        assertEquals(emptyList(), vm.onConnectTapped())
+        runCurrent()
+
+        assertEquals(ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff), vm.uiState.value.network)
+        assertEquals(0, sessions.created.size)
+    }
+
+    @Test
+    fun `with a mock camera host opening the app does not probe`() = runTest {
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+
+        vm.onStart()
+        runCurrent()
+
+        assertEquals(0, connection.probes)
+    }
+
+    @Test
+    fun `without a mock camera host sessions talk to the real scope address`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        assertEquals(CameraAddress(), sessions.addresses.single())
     }
 
     @Test

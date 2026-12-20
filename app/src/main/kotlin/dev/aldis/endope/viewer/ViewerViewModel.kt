@@ -167,7 +167,7 @@ class ViewerViewModel(
             }.distinctUntilChanged().collect { lostInFront ->
                 if (!lostInFront) {
                     reconnectDeclined.value = false
-                } else if (missingPermissions().isEmpty()) {
+                } else if (connection.missingPermissions().isEmpty()) {
                     connection.connect()
                 } else {
                     reconnectDeclined.value = true
@@ -175,10 +175,6 @@ class ViewerViewModel(
             }
         }
     }
-
-    /** Runtime permissions the Connect button must ask for first; empty when none (or with the mock camera). */
-    private fun missingPermissions(): List<String> =
-        if (cameraHostOverride == null) connection.missingPermissions() else emptyList()
 
     /**
      * The Connect button. Returns the permissions to ask the user for before the connector can request the network
@@ -205,7 +201,7 @@ class ViewerViewModel(
             return emptyList()
         }
         if (connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride))) return emptyList()
-        val missing = missingPermissions()
+        val missing = connection.missingPermissions()
         if (missing.isEmpty()) connection.connect()
         return missing
     }
