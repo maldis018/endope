@@ -11,8 +11,11 @@ sealed interface ScopeNetwork {
     data object Searching : ScopeNetwork
 
     /**
-     * On the scope's network. [ssid] is the network name when Android lets the app read it, which on API 33 and up it
-     * does not (reading it needs location access).
+     * On the scope's network. [ssid] is the network name, or null when the app could not learn it. Android shows the
+     * name only to apps with location access, so: after a probe ([WifiConnector.useCurrentWifiIfScope]) it is the name
+     * the camera's devinfo reply gives, on any API level; on the already-joined path (API 29 to 32, location granted)
+     * it is the joined network's; on the dialog path it is filled in from capability updates only on API 31 and 32
+     * with location granted, and stays null on API 29 and 30 and on 33 and up.
      */
     data class Connected(val network: Network, val ssid: String?) : ScopeNetwork
 
