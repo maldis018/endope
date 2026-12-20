@@ -29,6 +29,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -112,7 +115,8 @@ fun ViewerScreen(
         }
         statusChipFor(quality, hasPicture = frame != null)?.let { chip ->
             Surface(
-                modifier = Modifier.align(Alignment.Center),
+                // A live region, so TalkBack says "Reconnecting" when the link drops, without a touch.
+                modifier = Modifier.align(Alignment.Center).semantics { liveRegion = LiveRegionMode.Polite },
                 shape = RoundedCornerShape(50),
                 color = Color.Black.copy(alpha = 0.7f),
                 contentColor = Color.White,

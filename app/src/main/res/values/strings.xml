@@ -33,7 +33,6 @@
     <string name="viewer_state_failed">Connection failed: %1$s</string>
     <string name="viewer_battery_description">Battery %1$s</string>
     <string name="viewer_battery_unknown_description">Battery level unknown</string>
-    <string name="viewer_charging_description">Charging</string>
     <string name="viewer_battery_charging_description">Battery %1$s, charging</string>
     <string name="viewer_status_description">%1$s. %2$s</string>
     <string name="viewer_quality_streaming">Streaming</string>
