@@ -78,7 +78,8 @@ class WifiConnector(context: Context) {
     /**
      * Uses the current Wi-Fi network if its SSID starts with `Suear-`; otherwise requests one with
      * WifiNetworkSpecifier (SSID prefix `Suear-`, open network, no internet capability required). A no-op while
-     * Searching, Connected, or reconnecting after Lost (see below), so calling it on every start is safe. The SSID is
+     * Searching, Connected, or reconnecting after Lost (see below; that includes Unavailable(WifiOff) while the
+     * reconnect waits for Wi-Fi), so calling it on every start is safe. The SSID is
      * only readable with location access, so on API 33 and up this always takes the specifier path.
      *
      * Once the camera has named its access point on a connection (devinfo carries the SSID and BSSID), that pair is
@@ -87,7 +88,10 @@ class WifiConnector(context: Context) {
      * Settings shows a one-network dialog the first time. That request gives up after 20 s (Unavailable(NotFound)):
      * a pair that has connected this way before is kept and the next connect() uses the dialog once; one that never
      * has is forgotten. When a Connected network is lost and its pair was approved, it is asked for again the same way
-     * at once with no time limit, so the state goes from Lost back to Connected on its own when the scope returns.
+     * at once, so the state goes from Lost back to Connected on its own when the scope returns. While that reconnect
+     * waits, Wi-Fi turned off shows Unavailable(WifiOff) and Wi-Fi turned back on returns to Lost with a fresh request
+     * (Android stops acting on the old one). The request is also registered afresh every 30 s while Lost, and after
+     * ten minutes the reconnect gives up with Unavailable(NotFound).
      * Android only accepts that request while the app is in the foreground; in the background it ends with
      * Unavailable(NotFound) and the next connect() starts over.
      */
@@ -165,8 +169,9 @@ class WifiConnector(context: Context) {
             val watcher = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
                     val wifiState = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
-                    if (wifiState == WifiManager.WIFI_STATE_DISABLING || wifiState == WifiManager.WIFI_STATE_DISABLED) {
-                        events.onWifiDisabled()
+                    when (wifiState) {
+                        WifiManager.WIFI_STATE_DISABLING, WifiManager.WIFI_STATE_DISABLED -> events.onWifiDisabled()
+                        WifiManager.WIFI_STATE_ENABLED -> events.onWifiEnabled()
                     }
                 }
             }
@@ -197,6 +202,12 @@ class WifiConnector(context: Context) {
                 val reply = devinfoProbe(network.scopeSocketFactory(), CameraAddress(), IDENTIFY_TIMEOUT)
                 reply?.let(::accessPointOf)?.let(onIdentified)
             }
+        }
+
+        override fun schedule(delay: Duration, action: () -> Unit): Registration {
+            val task = Runnable(action)
+            mainHandler.postDelayed(task, delay.inWholeMilliseconds)
+            return Registration { mainHandler.removeCallbacks(task) }
         }
 
         override fun loadKnownScope(): KnownScope? {
