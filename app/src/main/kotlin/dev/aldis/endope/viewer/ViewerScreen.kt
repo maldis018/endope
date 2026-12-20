@@ -1,6 +1,5 @@
 package dev.aldis.endope.viewer
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,7 +11,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -20,6 +18,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import dev.aldis.endope.R
 import dev.aldis.endope.protocol.SessionState
+import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.viewer.picture.ScopePicture
 
 /**
  * The bare viewer: the newest picture centered and scaled to fit on black, and a small readout of the session state
@@ -31,11 +31,15 @@ fun ViewerScreen(state: ViewerUiState, modifier: Modifier = Modifier) {
     Box(modifier = modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
         val frame = state.frame
         if (frame != null) {
-            Image(
-                bitmap = frame,
-                contentDescription = stringResource(R.string.viewer_picture_description),
+            // TEMPORARY: accel, settings and dimmed are placeholders until viewer/session-extras puts them in
+            // ViewerUiState; switch to state.accel, state.settings and the reconnecting state then.
+            ScopePicture(
+                frame = frame,
+                accel = null,
+                settings = ViewerSettings(),
+                dimmed = false,
+                onCalibrated = {},
                 modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Fit,
             )
         }
         Text(
