@@ -15,6 +15,7 @@ import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.viewer.chrome.ConnectionQuality
 import dev.aldis.endope.viewer.chrome.connectionQuality
+import dev.aldis.endope.viewer.chrome.pictureIsCurrent
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
@@ -340,6 +341,16 @@ class ViewerViewModel(
      * [ViewerUiState.frame] but read directly, so for an instant it can be one frame ahead of what the screen draws.
      */
     fun latestJpeg(): ByteArray? = picture.value.jpeg
+
+    /**
+     * Whether the picture on screen is current enough to save, read from the state as it is now. The shutter calls this
+     * when it is tapped, so a tap that comes before the screen has been redrawn for a state change still sees the change.
+     */
+    fun isPictureCurrent(): Boolean {
+        val state = uiState.value
+        val quality = connectionQuality(state.network, state.session, state.connectionLost)
+        return pictureIsCurrent(quality, state.frameStale)
+    }
 
     /** The user answered the permission prompt; the connector reports a denial as its own state. */
     fun onPermissionsAnswered() = connection.connect()

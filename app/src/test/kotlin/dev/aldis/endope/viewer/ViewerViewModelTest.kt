@@ -1509,4 +1509,24 @@ class ViewerViewModelTest {
 
         assertTrue(vm.uiState.value.frameStale, "the frame rate is not a picture")
     }
+
+    @Test
+    fun `the picture is current at the instant the state changes, with no screen redraw needed`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.frames.emit(frame(1))
+        runCurrent()
+        assertTrue(vm.isPictureCurrent())
+
+        passTime(2.seconds)
+        assertFalse(vm.isPictureCurrent(), "stale as soon as the 2 seconds are up")
+
+        session.frames.emit(frame(2))
+        runCurrent()
+        assertTrue(vm.isPictureCurrent())
+
+        session.state.value = SessionState.Reconnecting
+        runCurrent()
+        assertFalse(vm.isPictureCurrent(), "the link is no longer streaming")
+    }
 }
