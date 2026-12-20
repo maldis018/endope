@@ -38,7 +38,8 @@ import org.junit.jupiter.params.provider.ValueSource
 
 /**
  * [ScopeSession] against [FakeCamera] on loopback. Timings are short so the suite stays fast; the waits are bounded
- * polls with generous limits, and timing assertions only check lower bounds the session must respect.
+ * polls with generous limits. Timing assertions check lower bounds the session must respect, and the watchdog's upper
+ * bounds sit below the config defaults.
  */
 internal class ScopeSessionTest {
     private val resendAfter = 200.milliseconds
