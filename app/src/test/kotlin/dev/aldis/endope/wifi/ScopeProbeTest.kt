@@ -25,10 +25,14 @@ private val LOOPBACK = InetAddress.getByName(HOST)
 private const val SEQ = 0x1234
 
 /** A devinfo reply payload laid out as the real scope's (docs/protocol.md "Observed"), with its MAC at 0x71. */
-private fun devinfoPayload(name: String = "BK7231U-XRH-Suear-1b0b", mac: List<Int> = listOf(0x44, 0x73, 0x07, 0x27, 0xa1, 0x9f)) =
+private fun devinfoPayload(
+    name: String = "BK7231U-XRH-Suear-1b0b",
+    mac: List<Int> = listOf(0x44, 0x73, 0x07, 0x27, 0xa1, 0x9f),
+) =
     ByteArray(0x80).also { payload ->
         payload[0] = 1
-        val strings = "YPC\u0000BK7231U-XRH-X6\u0000wifi disconnected V10\u0000$name\u0000".toByteArray(Charsets.ISO_8859_1)
+        val strings = "YPC\u0000BK7231U-XRH-X6\u0000wifi disconnected V10\u0000$name\u0000"
+            .toByteArray(Charsets.ISO_8859_1)
         strings.copyInto(payload, destinationOffset = 4)
         mac.forEachIndexed { i, b -> payload[0x71 + i] = b.toByte() }
     }

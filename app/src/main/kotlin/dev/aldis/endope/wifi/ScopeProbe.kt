@@ -97,7 +97,8 @@ internal fun accessPointOf(reply: ByteArray): ScopeAccessPoint? {
     val text = String(payload, Charsets.ISO_8859_1)
     val at = text.indexOf(SCOPE_SSID_PREFIX)
     if (at < 0) return null
-    val id = text.substring(at + SCOPE_SSID_PREFIX.length).takeWhile { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
+    val id = text.substring(at + SCOPE_SSID_PREFIX.length)
+        .takeWhile { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' }
     if (id.isEmpty()) return null
 
     val mac = payload.copyOfRange(MAC_OFFSET, MAC_OFFSET + MAC_SIZE)

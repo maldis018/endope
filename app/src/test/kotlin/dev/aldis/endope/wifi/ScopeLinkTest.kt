@@ -849,4 +849,57 @@ class ScopeLinkTest {
         assertEquals(LinkState.Connected(Net(2), null), link.state)
         assertEquals(listOf(reconnect), platform.live)
     }
+
+    @Test
+    fun `the reconnect ending because Wi-Fi went off, before the broadcast says so, still comes back with Wi-Fi`() {
+        val reconnect = loseConnectedScope()
+        platform.wifiEnabled = false
+
+        reconnect.events.onUnavailable()
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), link.state)
+        reconnect.events.onWifiDisabled()
+        link.connect()
+        assertEquals(listOf(reconnect), platform.live)
+
+        platform.wifiEnabled = true
+        reconnect.events.onWifiEnabled()
+
+        assertEquals(LinkState.Lost, link.state)
+        assertEquals(SCOPE, platform.live.single().exact)
+        assertTrue(reconnect.cancelled)
+    }
+
+    @Test
+    fun `a dialog request that ended with Wi-Fi off does not turn into a reconnect when Wi-Fi comes back`() {
+        platform.stored = KnownScope(SCOPE, approved = true, confirmed = true)
+        val link = newLink()
+        link.connect()
+        platform.timers.clear()
+        platform.wifiEnabled = false
+        events().onUnavailable()
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), link.state)
+
+        platform.wifiEnabled = true
+        events().onWifiEnabled()
+
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), link.state)
+        assertEquals(1, platform.registered.size)
+    }
+
+    @Test
+    fun `Wi-Fi going off and on twice while Lost comes back each time`() {
+        val first = loseConnectedScope()
+        first.events.onWifiDisabled()
+        first.events.onWifiEnabled()
+        val second = platform.live.single()
+
+        second.events.onWifiEnabled()
+        assertEquals(listOf(second), platform.live)
+
+        second.events.onWifiDisabled()
+        second.events.onWifiEnabled()
+        assertTrue(second.cancelled)
+        assertEquals(LinkState.Lost, link.state)
+        assertEquals(SCOPE, platform.live.single().exact)
+    }
 }
