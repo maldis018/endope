@@ -1,6 +1,9 @@
 package dev.aldis.endope.wifi
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
@@ -116,7 +119,33 @@ class WifiConnector(context: Context) {
             val specifier = WifiNetworkSpecifier.Builder()
                 .setSsidPattern(PatternMatcher(SCOPE_SSID_PREFIX, PatternMatcher.PATTERN_PREFIX))
                 .build()
-            return register(wifiRequest().setNetworkSpecifier(specifier).build(), events)
+            val request = register(wifiRequest().setNetworkSpecifier(specifier).build(), events)
+            val watcher = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    val wifiState = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
+                    if (wifiState == WifiManager.WIFI_STATE_DISABLING || wifiState == WifiManager.WIFI_STATE_DISABLED) {
+                        events.onWifiDisabled()
+                    }
+                }
+            }
+            // A sticky broadcast: the current state arrives at once, so Wi-Fi turned off just before this is seen too.
+            try {
+                ContextCompat.registerReceiver(
+                    appContext,
+                    watcher,
+                    IntentFilter(WifiManager.WIFI_STATE_CHANGED_ACTION),
+                    null,
+                    mainHandler,
+                    ContextCompat.RECEIVER_NOT_EXPORTED,
+                )
+            } catch (e: RuntimeException) {
+                request.cancel()
+                throw e
+            }
+            return Registration {
+                appContext.unregisterReceiver(watcher)
+                request.cancel()
+            }
         }
 
         override fun holdWifi(events: LinkEvents<Network>): Registration = register(wifiRequest().build(), events)
