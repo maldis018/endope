@@ -1,0 +1,23 @@
+package dev.aldis.endope
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import dev.aldis.endope.wifi.WifiConnector
+
+/**
+ * The app's long-lived objects, built by hand: there are too few for a dependency injection framework. It lives as
+ * long as the process, so the Wi-Fi connector outlives the activity (the view model decides when to release it).
+ */
+class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
+
+    val wifiConnector: WifiConnector by lazy { WifiConnector(appContext) }
+
+    /**
+     * The network the phone is using right now, or null when it has none. Only debug builds use it, to reach a mock
+     * camera on the current network instead of joining the scope's Wi-Fi.
+     */
+    fun activeNetwork(): Network? =
+        appContext.getSystemService(ConnectivityManager::class.java).activeNetwork
+}
