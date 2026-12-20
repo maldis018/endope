@@ -60,6 +60,13 @@ fun isPictureDimmed(quality: ConnectionQuality): Boolean =
     quality == ConnectionQuality.Reconnecting || quality == ConnectionQuality.Lost
 
 /**
+ * Whether the picture on screen is current enough to save: the link streams and a new picture arrived recently. The
+ * session takes seconds to notice a silent camera, so [frameStale] covers that gap.
+ */
+fun pictureIsCurrent(quality: ConnectionQuality, frameStale: Boolean): Boolean =
+    quality == ConnectionQuality.Streaming && !frameStale
+
+/**
  * The battery to show: the last reading while the link is up, unknown while it is being won back or is lost, since a
  * reading from before the outage says nothing about the scope now (and would arm the low-battery rule from stale data).
  */

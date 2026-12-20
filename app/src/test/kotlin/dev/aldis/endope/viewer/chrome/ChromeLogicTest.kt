@@ -96,6 +96,17 @@ class StatusChipTest {
     }
 }
 
+class PictureIsCurrentTest {
+    @Test
+    fun `only a streaming link with a recent picture is current`() {
+        assertTrue(pictureIsCurrent(ConnectionQuality.Streaming, frameStale = false))
+        assertFalse(pictureIsCurrent(ConnectionQuality.Streaming, frameStale = true), "the camera went quiet")
+        assertFalse(pictureIsCurrent(ConnectionQuality.Reconnecting, frameStale = false))
+        assertFalse(pictureIsCurrent(ConnectionQuality.Lost, frameStale = false))
+        assertFalse(pictureIsCurrent(ConnectionQuality.Down, frameStale = false))
+    }
+}
+
 class BatteryWhileLinkedTest {
     private val reading = battery(50, charging = true)
 

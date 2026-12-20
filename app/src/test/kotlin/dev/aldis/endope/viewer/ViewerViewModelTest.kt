@@ -1448,4 +1448,65 @@ class ViewerViewModelTest {
         assertFalse(vm.uiState.value.keepViewer, "the viewer steps aside")
         assertFalse(vm.uiState.value.connectionLost)
     }
+
+    @Test
+    fun `a picture turns stale 2 seconds after the newest one while the session still says streaming`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        assertFalse(vm.uiState.value.frameStale)
+
+        passTime(2.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.frameStale, "1.999 seconds after the picture")
+        assertEquals(SessionState.Streaming, vm.uiState.value.session)
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.frameStale, "2 seconds after the picture")
+    }
+
+    @Test
+    fun `each new picture clears the stale flag and restarts the 2 seconds`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        passTime(1500.milliseconds)
+
+        sessions.created[0].frames.emit(frame(2))
+        passTime(1999.milliseconds)
+        assertFalse(vm.uiState.value.frameStale, "3.499 seconds in, 1.999 after the newest picture")
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.frameStale)
+
+        sessions.created[0].frames.emit(frame(3))
+        runCurrent()
+        assertFalse(vm.uiState.value.frameStale, "a picture after a silence clears it at once")
+    }
+
+    @Test
+    fun `a frame that does not decode does not count as a new picture`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        passTime(1.seconds)
+
+        pictures.undecodableFrameId = 2
+        sessions.created[0].frames.emit(frame(2))
+        passTime(1.seconds)
+
+        assertTrue(vm.uiState.value.frameStale, "2 seconds after the last picture that was shown")
+    }
+
+    @Test
+    fun `numbers that change between pictures do not refresh a stale picture`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        passTime(1.seconds)
+
+        sessions.created[0].stats.value = SessionStats(15.0, 2, null)
+        passTime(1.seconds)
+
+        assertTrue(vm.uiState.value.frameStale, "the frame rate is not a picture")
+    }
 }

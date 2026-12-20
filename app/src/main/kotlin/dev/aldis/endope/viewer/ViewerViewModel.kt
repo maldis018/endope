@@ -53,6 +53,14 @@ private val NETWORK_HOLD_AFTER_STOP = 60.seconds
  */
 internal val CONNECTION_LOST_AFTER = 30.seconds
 
+/**
+ * How long the newest picture may be without a successor before it counts as stale and the shutter is turned off. The
+ * session itself takes longer to notice a silent camera (it turns to reconnecting only after its own silence timeout),
+ * and until then the viewer would read as live over a frozen picture. The scope sends at least several pictures a
+ * second, so 2 seconds is many missed frames and still short enough that a tap never saves a frozen one.
+ */
+internal val FRAME_STALE_AFTER = 2.seconds
+
 /** How long to wait before starting a session again after it failed for a reason other than a VPN. */
 private val RETRY_AFTER_FAILURE = 3.seconds
 
@@ -67,6 +75,8 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
  * @property connectionLost the link has been reconnecting for [CONNECTION_LOST_AFTER] without streaming again; the app
  * still keeps trying, and a returning picture clears this at once.
+ * @property frameStale no new picture has been shown for [FRAME_STALE_AFTER], whatever the session still says; true
+ * as well before the first picture of a run.
  * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
  * @property battery the scope's last battery status in this session, or null before the first.
  * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
@@ -81,6 +91,7 @@ data class ViewerUiState(
     val decodeFailures: Long = 0,
     val vpnBlocked: Boolean = false,
     val connectionLost: Boolean = false,
+    val frameStale: Boolean = false,
     val keepViewer: Boolean = false,
     val battery: Battery? = null,
     val accel: Accel? = null,
@@ -97,6 +108,7 @@ private data class LinkExtras(
     val reconnectDeclined: Boolean,
     val battery: Battery?,
     val connectionLost: Boolean,
+    val frameStale: Boolean,
 )
 
 /** What the session has produced so far; [accel] and [jpeg] belong to [frame], so they change together. */
@@ -106,6 +118,8 @@ private data class Picture(
     val accel: Accel? = null,
     val framesPerSecond: Double = 0.0,
     val framesDropped: Long = 0,
+    /** How many pictures this run has shown; each new one restarts the staleness wait. */
+    val shown: Long = 0,
 )
 
 /**
@@ -132,6 +146,7 @@ class ViewerViewModel(
     private val networkHold: Duration = NETWORK_HOLD_AFTER_STOP,
     private val retryAfterFailure: Duration = RETRY_AFTER_FAILURE,
     private val connectionLostAfter: Duration = CONNECTION_LOST_AFTER,
+    private val frameStaleAfter: Duration = FRAME_STALE_AFTER,
 ) : ViewModel(scope) {
     private val foreground = MutableStateFlow(false)
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
@@ -193,6 +208,17 @@ class ViewerViewModel(
         }
     }.stateIn(scope, SharingStarted.Eagerly, false)
 
+    /**
+     * True when no new picture was shown for [frameStaleAfter]. Every picture shown clears it and restarts the wait, so
+     * it is the frame timing itself, and not the session's slower silence timeout, that says the picture is frozen.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val frameStale: StateFlow<Boolean> = picture.map { it.shown }.distinctUntilChanged().transformLatest {
+        emit(false)
+        delay(frameStaleAfter)
+        emit(true)
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
     private var releaseJob: Job? = null
 
     /** Debug builds set this from the launch intent; see [cameraAddressFor]. Null means the real scope. */
@@ -202,14 +228,18 @@ class ViewerViewModel(
         networkView,
         sessionState,
         picture,
-        combine(vpnBlocked, reconnectDeclined, battery, connectionLost) { vpn, declined, battery, lost ->
-            LinkExtras(vpn, declined, battery, lost)
-        },
+        combine(
+            vpnBlocked,
+            reconnectDeclined,
+            battery,
+            connectionLost,
+            frameStale,
+        ) { vpn, declined, level, lost, stale -> LinkExtras(vpn, declined, level, lost, stale) },
         combine(pictures.failures, failuresBefore, settingsStore.settings) { failures, before, settings ->
             (failures - before) to settings
         },
     ) { view, session, picture, extras, (failures, settings) ->
-        val (vpn, declined, battery, lost) = extras
+        val (vpn, declined, battery, lost, stale) = extras
         ViewerUiState(
             network = view.network,
             session = session,
@@ -218,6 +248,7 @@ class ViewerViewModel(
             decodeFailures = failures,
             vpnBlocked = vpn,
             connectionLost = lost,
+            frameStale = stale,
             keepViewer = view.viewerShown && !vpn && !declined,
             battery = battery,
             accel = picture.accel,
@@ -436,7 +467,14 @@ class ViewerViewModel(
                     // The session's frames drop the oldest when this is slow, so a slow decode skips pictures.
                     session.frames.collect { received ->
                         pictures.decode(received)?.let { decoded ->
-                            picture.update { it.copy(frame = decoded, jpeg = received.jpeg, accel = received.accel) }
+                            picture.update {
+                                it.copy(
+                                    frame = decoded,
+                                    jpeg = received.jpeg,
+                                    accel = received.accel,
+                                    shown = it.shown + 1,
+                                )
+                            }
                         }
                     }
                 }
