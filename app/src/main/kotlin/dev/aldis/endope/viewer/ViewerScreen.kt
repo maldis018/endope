@@ -24,12 +24,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.aldis.endope.R
 import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.SessionState
@@ -48,7 +52,8 @@ import dev.aldis.endope.viewer.picture.ScopePicture
 import dev.aldis.endope.viewer.snapshot.SnapshotControls
 import dev.aldis.endope.viewer.snapshot.SnapshotFlash
 import dev.aldis.endope.viewer.snapshot.openSnapshot
-import dev.aldis.endope.viewer.snapshot.rememberSnapshotCamera
+import dev.aldis.endope.viewer.snapshot.shutterEnabled
+import dev.aldis.endope.viewer.snapshot.SnapshotViewModel
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlinx.coroutines.launch
 
@@ -76,7 +81,11 @@ fun ViewerScreen(
     var showSettings by rememberSaveable { mutableStateOf(false) }
     val snackbarHost = remember { SnackbarHostState() }
     LowBatterySnackbar(state.battery, snackbarHost)
-    val camera = rememberSnapshotCamera(snackbarHost)
+    val camera = viewModel<SnapshotViewModel>(factory = SnapshotViewModel.Factory).camera
+    val cameraState by camera.state.collectAsStateWithLifecycle()
+    val haptics = LocalHapticFeedback.current
+    val saveFailed = stringResource(R.string.snapshot_failed)
+    LaunchedEffect(camera) { camera.failures.collect { snackbarHost.showSnackbar(saveFailed) } }
     var rotationDegrees by remember { mutableFloatStateOf(0f) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -119,7 +128,7 @@ fun ViewerScreen(
             onSettings = { showSettings = true },
             modifier = Modifier.align(Alignment.TopCenter),
         )
-        SnapshotFlash(camera.shots)
+        SnapshotFlash(cameraState.shots)
         Column(
             modifier = Modifier.align(Alignment.BottomCenter),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -127,9 +136,13 @@ fun ViewerScreen(
             SnackbarHost(snackbarHost)
             Text(text = readoutText(state), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
             SnapshotControls(
-                shutterEnabled = camera.enabled(hasPicture = frame != null),
-                onShutter = { camera.shoot(latestJpeg(), state.settings, rotationDegrees) },
-                thumbnailUri = camera.lastUri,
+                shutterEnabled = shutterEnabled(hasPicture = frame != null, saving = cameraState.saving),
+                onShutter = {
+                    if (camera.shoot(latestJpeg(), state.settings, rotationDegrees)) {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    }
+                },
+                thumbnailUri = cameraState.lastUri,
                 onThumbnail = { uri ->
                     if (!openSnapshot(context, uri)) scope.launch { snackbarHost.showSnackbar(noViewer) }
                 },

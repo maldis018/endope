@@ -249,8 +249,9 @@ class ViewerViewModel(
     }
 
     /**
-     * The JPEG bytes of the picture now shown, as received from the scope, or null while there is none (before the first
-     * frame of a session). A frame that did not decode is not kept, so this always matches [ViewerUiState.frame].
+     * The JPEG bytes of the newest picture decoded, as received from the scope, or null while there is none (before the
+     * first frame of a session). A frame that did not decode is not kept. It is set together with the frame in
+     * [ViewerUiState.frame] but read directly, so for an instant it can be one frame ahead of what the screen draws.
      */
     fun latestJpeg(): ByteArray? = picture.value.jpeg
 

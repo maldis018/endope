@@ -34,8 +34,9 @@ internal sealed interface SnapshotResult {
  * Turns the picture on screen into a saved file, off the main thread.
  *
  * With [ViewerSettings.snapshotAsSeen] the picture is drawn by [renderer]; otherwise the received JPEG is saved
- * unchanged. A failure is logged and returned as [SnapshotResult.Failed]; it never throws, except for the caller being
- * cancelled.
+ * unchanged. An [Exception] while drawing or saving is logged and returned as [SnapshotResult.Failed]; the only thing
+ * thrown is the caller being cancelled. (An [Error] such as running out of memory is not caught: it is not something a
+ * snapshot can recover from.)
  */
 internal class SnapshotTaker(
     private val renderer: SnapshotRenderer,

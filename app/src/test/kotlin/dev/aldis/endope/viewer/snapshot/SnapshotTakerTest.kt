@@ -21,10 +21,12 @@ private val NOON = LocalDateTime.of(2026, 12, 19, 12, 0, 0)
 
 private class FakeRenderer : SnapshotRenderer {
     val calls = mutableListOf<Triple<ByteArray, Float, Boolean>>()
+    val threads = mutableListOf<Thread>()
     var failure: Exception? = null
 
     override fun render(jpeg: ByteArray, rotationDegrees: Float, masked: Boolean): ByteArray {
         calls += Triple(jpeg, rotationDegrees, masked)
+        threads += Thread.currentThread()
         failure?.let { throw it }
         return RENDERED
     }
@@ -128,16 +130,18 @@ class SnapshotTakerTest {
     }
 
     @Test
-    fun `drawing and writing run on the given dispatcher, not on the caller's thread`() = runTest {
+    fun `drawing and writing both run on the given dispatcher, not on the caller's thread`() = runTest {
         val executor = Executors.newSingleThreadExecutor { Thread(it, "snapshot-io") }
         try {
             val taker = SnapshotTaker(renderer, writer, { _, _ -> }, { NOON }, executor.asCoroutineDispatcher())
 
-            taker.take(ORIGINAL, ViewerSettings(snapshotAsSeen = false), 0f)
+            taker.take(ORIGINAL, ViewerSettings(snapshotAsSeen = true), 0f)
 
-            val thread = writer.threads.single()
-            assertEquals("snapshot-io", thread.name)
-            assertNotEquals(Thread.currentThread(), thread)
+            val drawn = renderer.threads.single()
+            val written = writer.threads.single()
+            assertEquals("snapshot-io", drawn.name)
+            assertEquals("snapshot-io", written.name)
+            assertNotEquals(Thread.currentThread(), drawn)
         } finally {
             executor.shutdown()
         }
