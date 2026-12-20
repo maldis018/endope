@@ -41,6 +41,8 @@
     <string name="settings_keep_screen_on_detail">While the picture is streaming</string>
     <string name="settings_light">Scope light</string>
     <string name="settings_light_detail">The scope gets hot with the light on</string>
+    <string name="settings_snapshot_as_seen">Snapshot: as seen</string>
+    <string name="settings_snapshot_as_seen_detail">Save the picture upright and masked as on screen. Off saves the original from the scope.</string>
     <string name="settings_reset_calibration">Reset calibration</string>
     <string name="settings_debug">Debug</string>
     <string name="settings_debug_fps">Frames per second: %1$s</string>
@@ -51,4 +53,10 @@
     <string name="settings_about">About</string>
     <string name="settings_about_version">Endope version %1$s</string>
     <string name="settings_version_unknown">unknown</string>
+    <string name="snapshot_shutter">Take a picture</string>
+    <string name="snapshot_thumbnail">Open the last saved picture</string>
+    <string name="snapshot_auto_rotate_on">Auto-rotate on</string>
+    <string name="snapshot_auto_rotate_off">Auto-rotate off</string>
+    <string name="snapshot_failed">Could not save the picture</string>
+    <string name="snapshot_no_viewer">No app can open the picture</string>
 </resources>

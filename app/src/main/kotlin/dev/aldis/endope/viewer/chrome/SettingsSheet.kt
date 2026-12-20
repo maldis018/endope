@@ -85,6 +85,12 @@ fun SettingsSheet(
                 checked = settings.lightOn,
                 onCheckedChange = { on -> onChange { it.copy(lightOn = on) } },
             )
+            SwitchRow(
+                title = stringResource(R.string.settings_snapshot_as_seen),
+                detail = stringResource(R.string.settings_snapshot_as_seen_detail),
+                checked = settings.snapshotAsSeen,
+                onCheckedChange = { on -> onChange { it.copy(snapshotAsSeen = on) } },
+            )
             OutlinedButton(onClick = { onChange(::resetCalibration) }) {
                 Text(stringResource(R.string.settings_reset_calibration))
             }
