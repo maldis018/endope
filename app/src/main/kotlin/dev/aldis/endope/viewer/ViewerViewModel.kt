@@ -94,6 +94,15 @@ class ViewerViewModel(
     private val picture = MutableStateFlow(Picture())
     private val vpnBlocked = MutableStateFlow(false)
 
+    /** The decoder's failure count when this run began, so an earlier run's failures do not count against this one. */
+    private val failuresBefore = MutableStateFlow(0L)
+
+    /** The lost network cannot be asked for without the user (a permission is missing), so the viewer steps aside. */
+    private val reconnectDeclined = MutableStateFlow(false)
+
+    /** True from a Connect tap until its probe and request have been issued; a second tap meanwhile is ignored. */
+    private var tapInFlight = false
+
     /** Bumped by Try again on a network that is already up, so the session starts over on it. */
     private val attempt = MutableStateFlow(0)
 
@@ -122,9 +131,9 @@ class ViewerViewModel(
         networkView,
         sessionState,
         picture,
-        vpnBlocked,
-        pictures.failures,
-    ) { view, session, picture, vpn, failures ->
+        combine(vpnBlocked, reconnectDeclined) { vpn, declined -> vpn to declined },
+        combine(pictures.failures, failuresBefore) { failures, before -> (failures - before).coerceAtLeast(0) },
+    ) { view, session, picture, (vpn, declined), failures ->
         ViewerUiState(
             network = view.network,
             session = session,
@@ -132,7 +141,7 @@ class ViewerViewModel(
             framesPerSecond = picture.framesPerSecond,
             decodeFailures = failures,
             vpnBlocked = vpn,
-            keepViewer = view.viewerShown,
+            keepViewer = view.viewerShown && !vpn && !declined,
         )
     }.stateIn(
         scope,
@@ -150,11 +159,20 @@ class ViewerViewModel(
             ) { network, foreground, _ -> network.takeIf { foreground } }
                 .collectLatest { network -> if (network != null) runSessionSafely(network) }
         }
-        // A network lost while the viewer is in front is asked for again, without waiting for a tap.
+        // A network lost while the viewer is in front is asked for again, without waiting for a tap, unless a VPN is
+        // the problem or the request needs a permission the user was never asked for (the probe needs none).
         scope.launch {
-            combine(networkView, foreground) { view, foreground ->
-                view.network == ScopeNetwork.Lost && view.viewerShown && foreground
-            }.distinctUntilChanged().collect { lostInFront -> if (lostInFront) connection.connect() }
+            combine(networkView, foreground, vpnBlocked) { view, foreground, vpn ->
+                view.network == ScopeNetwork.Lost && view.viewerShown && foreground && !vpn
+            }.distinctUntilChanged().collect { lostInFront ->
+                if (!lostInFront) {
+                    reconnectDeclined.value = false
+                } else if (missingPermissions().isEmpty()) {
+                    connection.connect()
+                } else {
+                    reconnectDeclined.value = true
+                }
+            }
         }
     }
 
@@ -168,6 +186,16 @@ class ViewerViewModel(
      * scope's Wi-Fi, a request was started, or this is a retry on a network that is up.
      */
     suspend fun onConnectTapped(): List<String> {
+        if (tapInFlight) return emptyList()
+        tapInFlight = true
+        try {
+            return connectFromTap()
+        } finally {
+            tapInFlight = false
+        }
+    }
+
+    private suspend fun connectFromTap(): List<String> {
         if (cameraHostOverride != null) {
             connectToMockCamera()
             return emptyList()
@@ -250,6 +278,9 @@ class ViewerViewModel(
         } catch (e: Exception) {
             log("The session ended with an unexpected error", e)
             sessionState.value = SessionState.Failed("unexpected error: $e")
+            // Nothing else would start another session: the network, the foreground and the attempt are unchanged.
+            delay(retryAfterFailure)
+            attempt.update { it + 1 }
         }
     }
 
@@ -270,6 +301,7 @@ class ViewerViewModel(
             )
             val session = sessions.create(network, cameraAddressFor(cameraHostOverride), sessionScope)
             picture.value = Picture()
+            failuresBefore.value = pictures.failures.value
             try {
                 session.start()
                 launch {

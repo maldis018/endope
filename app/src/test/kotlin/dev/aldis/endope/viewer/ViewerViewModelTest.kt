@@ -3,6 +3,8 @@ package dev.aldis.endope.viewer
 import android.net.FakeNetwork
 import android.net.Network
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.ImageBitmapConfig
+import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import dev.aldis.endope.protocol.CameraAddress
 import dev.aldis.endope.protocol.Frame
 import dev.aldis.endope.protocol.ScopeSession
@@ -14,13 +16,18 @@ import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,6 +47,8 @@ private class FakeConnection : ScopeConnection {
     var permissions = emptyList<String>()
     var scopeOnCurrentWifi = false
     var vpnBlocking = false
+    var probeDelay = 0.seconds
+    var vpnFailures = 0
     var connects = 0
     var releases = 0
     var probes = 0
@@ -56,11 +65,18 @@ private class FakeConnection : ScopeConnection {
 
     override suspend fun useCurrentWifiIfScope(address: CameraAddress): Boolean {
         probes++
+        delay(probeDelay)
         if (scopeOnCurrentWifi) state.value = ScopeNetwork.Connected(NET, null)
         return scopeOnCurrentWifi
     }
 
-    override fun vpnBlocks(network: Network) = vpnBlocking
+    override fun vpnBlocks(network: Network): Boolean {
+        if (vpnFailures > 0) {
+            vpnFailures--
+            throw java.net.SocketException("bind failed")
+        }
+        return vpnBlocking
+    }
 }
 
 private class FakeSession : ViewerSession {
@@ -91,23 +107,47 @@ private class FakeSessions : SessionFactory {
     }
 }
 
-private object NoPictures : PictureSource {
-    override val failures: StateFlow<Long> = MutableStateFlow(0L)
+private class FakeImage : ImageBitmap {
+    override val width = 1
+    override val height = 1
+    override val config = ImageBitmapConfig.Argb8888
+    override val colorSpace = ColorSpaces.Srgb
+    override val hasAlpha = true
 
-    override suspend fun decode(frame: Frame): ImageBitmap? = null
+    override fun readPixels(
+        buffer: IntArray,
+        startX: Int,
+        startY: Int,
+        width: Int,
+        height: Int,
+        bufferOffset: Int,
+        stride: Int,
+    ) = Unit
+
+    override fun prepareToDraw() = Unit
 }
+
+private class FakePictures : PictureSource {
+    override val failures = MutableStateFlow(0L)
+    val decoded = FakeImage()
+
+    override suspend fun decode(frame: Frame): ImageBitmap? = decoded
+}
+
+private fun frame() = Frame(ByteArray(0), null, 0, 0L)
 
 private val SCOPE_WIFI = ScopeNetwork.Connected(NET, "Suear-1234")
 
 class ViewerViewModelTest {
     private val connection = FakeConnection()
     private val sessions = FakeSessions()
+    private val pictures = FakePictures()
     private val logged = mutableListOf<String>()
 
     private fun TestScope.viewModel() = ViewerViewModel(
         connection = connection,
         sessions = sessions,
-        pictures = NoPictures,
+        pictures = pictures,
         activeNetwork = { null },
         log = { message, _ -> logged += message },
         scope = backgroundScope,
@@ -381,6 +421,118 @@ class ViewerViewModelTest {
     }
 
     @Test
+    fun `frames, the frame rate and decode failures reach the UI state and reset for each session`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        sessions.created[0].frames.emit(frame())
+        sessions.created[0].stats.value = SessionStats(17.0, 0, null)
+        pictures.failures.value = 3
+        runCurrent()
+        assertSame(pictures.decoded, vm.uiState.value.frame)
+        assertEquals(17.0, vm.uiState.value.framesPerSecond)
+        assertEquals(3, vm.uiState.value.decodeFailures)
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertEquals(0.0, vm.uiState.value.framesPerSecond, "the rate is zero while there is no session")
+        assertSame(pictures.decoded, vm.uiState.value.frame, "the last picture stays up while reconnecting")
+
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+        assertNull(vm.uiState.value.frame, "a new session starts without the old picture")
+        assertEquals(0, vm.uiState.value.decodeFailures, "earlier failures do not count against the new session")
+        pictures.failures.value = 4
+        runCurrent()
+        assertEquals(1, vm.uiState.value.decodeFailures)
+    }
+
+    @Test
+    fun `coming back to the app after the network was lost in the background asks for it`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.onStop(changingConfigurations = false)
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertEquals(0, connection.connects)
+
+        vm.onStart()
+        runCurrent()
+
+        assertEquals(1, connection.connects)
+        assertTrue(vm.uiState.value.keepViewer)
+    }
+
+    @Test
+    fun `a lost network that needs a permission is not requested and the Connect screen takes over`() = runTest {
+        val vm = viewModel()
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertEquals(0, connection.connects, "asking would report PermissionDenied for a prompt the user never saw")
+        assertFalse(vm.uiState.value.keepViewer)
+    }
+
+    @Test
+    fun `a lost network behind a VPN message is not requested and the message stays`() = runTest {
+        val vm = viewModel()
+        connection.vpnBlocking = true
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        assertTrue(vm.uiState.value.vpnBlocked)
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertEquals(0, connection.connects)
+        assertFalse(vm.uiState.value.keepViewer)
+    }
+
+    @Test
+    fun `a session that could not even be set up is tried again after a pause`() = runTest {
+        val vm = viewModel()
+        connection.vpnFailures = 1
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        assertTrue(vm.uiState.value.session is SessionState.Failed)
+        assertEquals(0, sessions.created.size)
+
+        advanceTimeBy(3.seconds)
+        runCurrent()
+
+        assertEquals(1, sessions.created.size)
+        assertEquals(1, sessions.created[0].starts)
+    }
+
+    @Test
+    fun `a second tap while the first is still probing is ignored`() = runTest {
+        val vm = viewModel()
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+        connection.probeDelay = 300.milliseconds
+
+        val first = async { vm.onConnectTapped() }
+        runCurrent()
+        val second = async { vm.onConnectTapped() }
+        advanceUntilIdle()
+
+        assertEquals(connection.permissions, first.await())
+        assertEquals(emptyList(), second.await())
+        assertEquals(1, connection.probes)
+    }
+
+    @Test
     fun `an unexpected error inside the session fails the session and not the app`() {
         val uncaught = mutableListOf<Throwable>()
         val logged = mutableListOf<String>()
@@ -392,7 +544,7 @@ class ViewerViewModelTest {
             sessions = { _, address, sessionScope ->
                 ScopeViewerSession(ScopeSession(SessionConfig(address = address), boom, sessionScope))
             },
-            pictures = NoPictures,
+            pictures = pictures,
             activeNetwork = { null },
             log = { message, _ -> logged += message },
             scope = scope,
