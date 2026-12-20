@@ -1,0 +1,97 @@
+package dev.aldis.endope.viewer
+
+import android.net.Network
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import dev.aldis.endope.protocol.CameraAddress
+import dev.aldis.endope.protocol.Frame
+import dev.aldis.endope.protocol.ScopeSession
+import dev.aldis.endope.protocol.SessionConfig
+import dev.aldis.endope.protocol.SessionState
+import dev.aldis.endope.protocol.SessionStats
+import dev.aldis.endope.wifi.ScopeNetwork
+import dev.aldis.endope.wifi.WifiConnector
+import dev.aldis.endope.wifi.scopeSocketFactory
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
+
+// The view model talks to the framework only through these small interfaces, so its lifecycle and retry rules run
+// in JVM tests with fakes. The classes after them are the thin production implementations.
+
+/** The scope's Wi-Fi, as [dev.aldis.endope.wifi.WifiConnector] offers it. */
+interface ScopeConnection {
+    val state: StateFlow<ScopeNetwork>
+
+    fun missingPermissions(): List<String>
+
+    fun connect()
+
+    fun release()
+
+    /** Joins the phone's current Wi-Fi when the scope answers on it, with no prompt. See [WifiConnector]. */
+    suspend fun useCurrentWifiIfScope(address: CameraAddress): Boolean
+
+    /** True when a VPN stops sockets from being bound to [network]. */
+    fun vpnBlocks(network: Network): Boolean
+}
+
+/** One [ScopeSession] as the view model uses it. */
+interface ViewerSession {
+    val state: StateFlow<SessionState>
+    val stats: StateFlow<SessionStats>
+    val frames: Flow<Frame>
+
+    fun start()
+
+    suspend fun stop()
+}
+
+/** Makes sessions for a network; [scope] is the scope the session's coroutines run in. */
+fun interface SessionFactory {
+    fun create(network: Network, address: CameraAddress, scope: CoroutineScope): ViewerSession
+}
+
+/** Turns received frames into pictures to draw. */
+interface PictureSource {
+    /** How many frames did not decode and were skipped. */
+    val failures: StateFlow<Long>
+
+    suspend fun decode(frame: Frame): ImageBitmap?
+}
+
+class WifiScopeConnection(private val connector: WifiConnector) : ScopeConnection {
+    override val state get() = connector.state
+
+    override fun missingPermissions() = connector.missingPermissions()
+
+    override fun connect() = connector.connect()
+
+    override fun release() = connector.release()
+
+    override suspend fun useCurrentWifiIfScope(address: CameraAddress) = connector.useCurrentWifiIfScope(address)
+
+    override fun vpnBlocks(network: Network) = connector.vpnBlocks(network)
+}
+
+class ScopeViewerSession(private val session: ScopeSession) : ViewerSession {
+    override val state get() = session.state
+    override val stats get() = session.stats
+    override val frames get() = session.frames
+
+    override fun start() = session.start()
+
+    override suspend fun stop() = session.stop()
+}
+
+/** Sessions on the real network: sockets bound to the Wi-Fi network, default timings, LED on at connect. */
+class ScopeSessionFactory : SessionFactory {
+    override fun create(network: Network, address: CameraAddress, scope: CoroutineScope): ViewerSession =
+        ScopeViewerSession(ScopeSession(SessionConfig(address = address), network.scopeSocketFactory(), scope))
+}
+
+class BitmapPictureSource(private val decoder: FrameDecoder = FrameDecoder()) : PictureSource {
+    override val failures get() = decoder.failures
+
+    override suspend fun decode(frame: Frame): ImageBitmap? = decoder.decode(frame)?.asImageBitmap()
+}

@@ -1,0 +1,384 @@
+package dev.aldis.endope.viewer
+
+import android.net.FakeNetwork
+import android.net.Network
+import androidx.compose.ui.graphics.ImageBitmap
+import dev.aldis.endope.protocol.CameraAddress
+import dev.aldis.endope.protocol.Frame
+import dev.aldis.endope.protocol.ScopeSession
+import dev.aldis.endope.protocol.SessionConfig
+import dev.aldis.endope.protocol.SessionState
+import dev.aldis.endope.protocol.SessionStats
+import dev.aldis.endope.protocol.SocketFactory
+import dev.aldis.endope.wifi.ScopeNetwork
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+
+private val NET = FakeNetwork(1)
+
+private class FakeConnection : ScopeConnection {
+    override val state = MutableStateFlow<ScopeNetwork>(ScopeNetwork.Idle)
+    var permissions = emptyList<String>()
+    var scopeOnCurrentWifi = false
+    var vpnBlocking = false
+    var connects = 0
+    var releases = 0
+    var probes = 0
+
+    override fun missingPermissions() = permissions
+
+    override fun connect() {
+        connects++
+    }
+
+    override fun release() {
+        releases++
+    }
+
+    override suspend fun useCurrentWifiIfScope(address: CameraAddress): Boolean {
+        probes++
+        if (scopeOnCurrentWifi) state.value = ScopeNetwork.Connected(NET, null)
+        return scopeOnCurrentWifi
+    }
+
+    override fun vpnBlocks(network: Network) = vpnBlocking
+}
+
+private class FakeSession : ViewerSession {
+    override val state = MutableStateFlow<SessionState>(SessionState.Idle)
+    override val stats = MutableStateFlow(SessionStats(0.0, 0, null))
+    override val frames = MutableSharedFlow<Frame>()
+    var starts = 0
+    var stops = 0
+
+    override fun start() {
+        starts++
+        state.value = SessionState.Connecting
+    }
+
+    override suspend fun stop() {
+        stops++
+        state.value = SessionState.Idle
+    }
+}
+
+private class FakeSessions : SessionFactory {
+    val created = mutableListOf<FakeSession>()
+
+    override fun create(network: Network, address: CameraAddress, scope: CoroutineScope): ViewerSession =
+        FakeSession().also { created += it }
+}
+
+private object NoPictures : PictureSource {
+    override val failures: StateFlow<Long> = MutableStateFlow(0L)
+
+    override suspend fun decode(frame: Frame): ImageBitmap? = null
+}
+
+private val SCOPE_WIFI = ScopeNetwork.Connected(NET, "Suear-1234")
+
+class ViewerViewModelTest {
+    private val connection = FakeConnection()
+    private val sessions = FakeSessions()
+    private val logged = mutableListOf<String>()
+
+    private fun TestScope.viewModel() = ViewerViewModel(
+        connection = connection,
+        sessions = sessions,
+        pictures = NoPictures,
+        activeNetwork = { null },
+        log = { message, _ -> logged += message },
+        scope = backgroundScope,
+        networkHold = 60.seconds,
+        retryAfterFailure = 3.seconds,
+    )
+
+    @Test
+    fun `the session runs only while the app is in front and the scope's network is up`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        runCurrent()
+        assertEquals(0, sessions.created.size, "the app is not in front yet")
+
+        vm.onStart()
+        runCurrent()
+        assertEquals(1, sessions.created.size)
+        assertEquals(1, sessions.created[0].starts)
+
+        vm.onStop(changingConfigurations = false)
+        runCurrent()
+        assertEquals(1, sessions.created[0].stops, "leaving the screen closes the session")
+        assertEquals(SessionState.Idle, vm.uiState.value.session)
+    }
+
+    @Test
+    fun `rotating the phone does not stop or restart the session`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        vm.onStop(changingConfigurations = true)
+        runCurrent()
+        vm.onStart()
+        advanceTimeBy(120.seconds)
+        runCurrent()
+
+        assertEquals(1, sessions.created.size)
+        assertEquals(0, sessions.created[0].stops)
+        assertEquals(0, connection.releases, "rotation must not start the release timer either")
+    }
+
+    @Test
+    fun `the scope's network is released a minute after the app leaves the screen and not before`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.onStop(changingConfigurations = false)
+
+        advanceTimeBy(59.seconds)
+        assertEquals(0, connection.releases)
+        advanceTimeBy(2.seconds)
+        assertEquals(1, connection.releases)
+    }
+
+    @Test
+    fun `coming back within the minute keeps the network and starts a new session`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.onStop(changingConfigurations = false)
+        advanceTimeBy(30.seconds)
+
+        vm.onStart()
+        advanceTimeBy(120.seconds)
+
+        assertEquals(0, connection.releases)
+        assertEquals(2, sessions.created.size)
+        assertEquals(1, sessions.created[1].starts)
+    }
+
+    @Test
+    fun `an SSID update on the same network does not restart the session`() = runTest {
+        val vm = viewModel()
+        connection.state.value = ScopeNetwork.Connected(NET, null)
+        vm.onStart()
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Connected(NET, "Suear-1234")
+        runCurrent()
+
+        assertEquals(1, sessions.created.size)
+        assertEquals(0, sessions.created[0].stops)
+    }
+
+    @Test
+    fun `a different network gets a new session after the old one has stopped`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+
+        assertEquals(2, sessions.created.size)
+        assertEquals(1, sessions.created[0].stops)
+    }
+
+    @Test
+    fun `a session that failed is started again after a pause`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        sessions.created[0].state.value = SessionState.Failed("network unavailable: Network is unreachable")
+        runCurrent()
+        assertEquals(1, sessions.created[0].starts, "not at once")
+        advanceTimeBy(3.seconds)
+        runCurrent()
+
+        assertEquals(2, sessions.created[0].starts)
+        assertFalse(vm.uiState.value.vpnBlocked)
+    }
+
+    @Test
+    fun `a bind refused by a VPN is shown as such and not retried`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        sessions.created[0].state.value = SessionState.Failed("network unavailable: Binding socket failed: EPERM")
+        advanceTimeBy(60.seconds)
+
+        assertTrue(vm.uiState.value.vpnBlocked)
+        assertEquals(1, sessions.created[0].starts)
+    }
+
+    @Test
+    fun `a VPN found before connecting stops the session from starting until the user tries again`() = runTest {
+        val vm = viewModel()
+        connection.vpnBlocking = true
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        assertTrue(vm.uiState.value.vpnBlocked)
+        assertEquals(0, sessions.created.size)
+
+        connection.vpnBlocking = false
+        assertEquals(emptyList(), vm.onConnectTapped())
+        runCurrent()
+
+        assertFalse(vm.uiState.value.vpnBlocked)
+        assertEquals(1, sessions.created.size)
+    }
+
+    @Test
+    fun `Connect on the scope's Wi-Fi goes straight to the viewer with no prompt`() = runTest {
+        val vm = viewModel()
+        connection.scopeOnCurrentWifi = true
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+
+        assertEquals(emptyList(), vm.onConnectTapped())
+        runCurrent()
+
+        assertEquals(0, connection.connects)
+        assertTrue(vm.uiState.value.network is ScopeNetwork.Connected)
+    }
+
+    @Test
+    fun `Connect elsewhere asks for the missing permissions first and joins after the answer`() = runTest {
+        val vm = viewModel()
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+
+        assertEquals(connection.permissions, vm.onConnectTapped())
+        assertEquals(0, connection.connects)
+        vm.onPermissionsAnswered()
+        assertEquals(1, connection.connects)
+    }
+
+    @Test
+    fun `Connect elsewhere with every permission granted joins at once`() = runTest {
+        val vm = viewModel()
+
+        assertEquals(emptyList(), vm.onConnectTapped())
+
+        assertEquals(1, connection.probes)
+        assertEquals(1, connection.connects)
+    }
+
+    @Test
+    fun `opening the app probes for the scope once and does nothing when it is already connected`() = runTest {
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        assertEquals(1, connection.probes)
+
+        connection.state.value = SCOPE_WIFI
+        runCurrent()
+        vm.onStop(changingConfigurations = true)
+        vm.onStart()
+        runCurrent()
+        assertEquals(1, connection.probes, "no probe over a network that is already up")
+        assertEquals(0, connection.connects, "opening the app never starts a Wi-Fi request by itself")
+    }
+
+    @Test
+    fun `a network lost while the viewer is in front is asked for again without a tap`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertEquals(1, connection.connects)
+        assertTrue(vm.uiState.value.keepViewer, "the viewer stays up as Reconnecting")
+    }
+
+    @Test
+    fun `a network lost while the app is in the background is not asked for`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.onStop(changingConfigurations = false)
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        advanceTimeBy(10.seconds)
+
+        assertEquals(0, connection.connects)
+    }
+
+    @Test
+    fun `a failed request ends the viewer so the Connect screen shows the reason`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound)
+        runCurrent()
+
+        assertFalse(vm.uiState.value.keepViewer)
+    }
+
+    @Test
+    fun `an unexpected error inside the session fails the session and not the app`() {
+        val uncaught = mutableListOf<Throwable>()
+        val logged = mutableListOf<String>()
+        val handler = CoroutineExceptionHandler { _, e -> uncaught += e }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + handler)
+        val boom = SocketFactory { throw IllegalStateException("boom") }
+        val vm = ViewerViewModel(
+            connection = connection.apply { state.value = SCOPE_WIFI },
+            sessions = { _, address, sessionScope ->
+                ScopeViewerSession(ScopeSession(SessionConfig(address = address), boom, sessionScope))
+            },
+            pictures = NoPictures,
+            activeNetwork = { null },
+            log = { message, _ -> logged += message },
+            scope = scope,
+            retryAfterFailure = 3600.seconds,
+        )
+        try {
+            vm.onStart()
+            val failed = runBlocking {
+                withTimeout(10.seconds) { vm.uiState.first { it.session is SessionState.Failed } }
+            }
+            assertTrue((failed.session as SessionState.Failed).reason.contains("unexpected error"))
+            assertEquals(emptyList(), uncaught)
+            assertTrue("The scope session failed" in logged, "$logged")
+        } finally {
+            scope.cancel()
+        }
+    }
+}
