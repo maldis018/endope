@@ -8,6 +8,8 @@ import androidx.compose.ui.graphics.colorspace.ColorSpaces
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import dev.aldis.endope.protocol.Accel
+import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.CameraAddress
 import dev.aldis.endope.protocol.Frame
 import dev.aldis.endope.protocol.ScopeSession
@@ -15,6 +17,8 @@ import dev.aldis.endope.protocol.SessionConfig
 import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.protocol.SessionStats
 import dev.aldis.endope.protocol.SocketFactory
+import dev.aldis.endope.settings.SettingsStore
+import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -30,12 +34,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -86,8 +92,24 @@ private class FakeSession : ViewerSession {
     override val state = MutableStateFlow<SessionState>(SessionState.Idle)
     override val stats = MutableStateFlow(SessionStats(0.0, 0, null))
     override val frames = MutableSharedFlow<Frame>()
+    override val battery = MutableStateFlow<Battery?>(null)
     var starts = 0
     var stops = 0
+
+    /** Every value passed to [setLed], in order. */
+    val ledCalls = mutableListOf<Boolean>()
+    var ledAcknowledged = true
+    var ledFailure: Exception? = null
+
+    /** When true, [setLed] never returns until the session is cancelled, like a command waiting for a reply. */
+    var ledHangs = false
+
+    override suspend fun setLed(on: Boolean): Boolean {
+        ledCalls += on
+        if (ledHangs) awaitCancellation()
+        ledFailure?.let { throw it }
+        return ledAcknowledged
+    }
 
     override fun start() {
         starts++
@@ -142,7 +164,22 @@ private class FakePictures : PictureSource {
     override suspend fun decode(frame: Frame): ImageBitmap? = if (frame.frameId == undecodableFrameId) null else decoded
 }
 
-private fun frame(id: Int = 0) = Frame(ByteArray(0), null, id, 0L)
+/** A store held in memory. [failUpdates] makes the next writes fail the way a full disk would. */
+private class FakeSettingsStore(initial: ViewerSettings = ViewerSettings()) : SettingsStore {
+    val current = MutableStateFlow(initial)
+    var failUpdates: Exception? = null
+    var updateHangs = false
+
+    override val settings = current
+
+    override suspend fun update(transform: (ViewerSettings) -> ViewerSettings) {
+        if (updateHangs) awaitCancellation()
+        failUpdates?.let { throw it }
+        current.value = transform(current.value)
+    }
+}
+
+private fun frame(id: Int = 0, accel: Accel? = null) = Frame(ByteArray(0), accel, id, 0L)
 
 private val SCOPE_WIFI = ScopeNetwork.Connected(NET, "Suear-1234")
 
@@ -150,6 +187,7 @@ class ViewerViewModelTest {
     private val connection = FakeConnection()
     private val sessions = FakeSessions()
     private val pictures = FakePictures()
+    private val settingsStore = FakeSettingsStore()
     private var activeNetwork: Network? = null
     private val logged = mutableListOf<String>()
 
@@ -157,6 +195,7 @@ class ViewerViewModelTest {
         connection = connection,
         sessions = sessions,
         pictures = pictures,
+        settingsStore = settingsStore,
         activeNetwork = { activeNetwork },
         log = { message, _ -> logged += message },
         scope = backgroundScope,
@@ -712,6 +751,7 @@ class ViewerViewModelTest {
             connection = connection,
             sessions = sessions,
             pictures = pictures,
+            settingsStore = settingsStore,
             activeNetwork = { null },
             log = { _, _ -> },
             scope = scope,
@@ -776,6 +816,286 @@ class ViewerViewModelTest {
         assertTrue(vm.uiState.value.network is ScopeNetwork.Connected)
     }
 
+    private fun TestScope.streamingViewModel(): ViewerViewModel {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        sessions.created[0].state.value = SessionState.Streaming
+        runCurrent()
+        return vm
+    }
+
+    @Test
+    fun `the battery reaches the UI state and is gone when the next session starts`() = runTest {
+        val vm = streamingViewModel()
+        assertNull(vm.uiState.value.battery)
+
+        sessions.created[0].battery.value = Battery(percent = 63, charging = true, sensorOk = true)
+        runCurrent()
+        assertEquals(Battery(63, charging = true, sensorOk = true), vm.uiState.value.battery)
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertEquals(63, vm.uiState.value.battery?.percent, "the last reading stays while reconnecting")
+
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+        assertNull(vm.uiState.value.battery, "a new session starts without the old reading")
+    }
+
+    @Test
+    fun `the accel of the shown frame reaches the UI state and a frame that does not decode leaves it alone`() = runTest {
+        val vm = streamingViewModel()
+        assertNull(vm.uiState.value.accel)
+
+        sessions.created[0].frames.emit(frame(1, Accel(1, 2, 3)))
+        runCurrent()
+        assertEquals(Accel(1, 2, 3), vm.uiState.value.accel)
+
+        pictures.undecodableFrameId = 2
+        sessions.created[0].frames.emit(frame(2, Accel(4, 5, 6)))
+        runCurrent()
+        assertEquals(Accel(1, 2, 3), vm.uiState.value.accel, "the picture on screen is still frame 1")
+
+        sessions.created[0].frames.emit(frame(3, accel = null))
+        runCurrent()
+        assertNull(vm.uiState.value.accel, "a frame without accel shows no accel, not the previous one")
+    }
+
+    @Test
+    fun `the accel and the dropped frames are gone when the next session starts`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1, Accel(1, 2, 3)))
+        sessions.created[0].stats.value = SessionStats(20.0, 7, null)
+        runCurrent()
+        assertEquals(7, vm.uiState.value.framesDropped)
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertEquals(7, vm.uiState.value.framesDropped, "the last count stays while reconnecting")
+        assertEquals(Accel(1, 2, 3), vm.uiState.value.accel)
+
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+        assertEquals(0, vm.uiState.value.framesDropped)
+        assertNull(vm.uiState.value.accel)
+    }
+
+    @Test
+    fun `a fresh install shows the default settings`() = runTest {
+        val vm = viewModel()
+        runCurrent()
+
+        assertEquals(ViewerSettings(), vm.uiState.value.settings)
+    }
+
+    @Test
+    fun `updating the settings goes through the store and the UI state shows what the store holds`() = runTest {
+        val vm = viewModel()
+        runCurrent()
+
+        vm.updateSettings { it.copy(circularMask = true, uprightOffsetDegrees = 12.5) }
+        runCurrent()
+
+        assertEquals(ViewerSettings(circularMask = true, uprightOffsetDegrees = 12.5), settingsStore.current.value)
+        assertEquals(settingsStore.current.value, vm.uiState.value.settings)
+
+        settingsStore.current.value = ViewerSettings(flipRotation = true)
+        runCurrent()
+        assertEquals(ViewerSettings(flipRotation = true), vm.uiState.value.settings, "a change in the store shows up")
+    }
+
+    @Test
+    fun `settings that could not be saved are logged and the UI keeps what the store holds`() = runTest {
+        val vm = viewModel()
+        settingsStore.failUpdates = java.io.IOException("disk full")
+        runCurrent()
+
+        vm.updateSettings { it.copy(keepScreenOn = false) }
+        runCurrent()
+
+        assertTrue("Saving the settings failed" in logged, "$logged")
+        assertTrue(vm.uiState.value.settings.keepScreenOn, "the screen shows the stored value, not the attempt")
+
+        settingsStore.failUpdates = null
+        vm.updateSettings { it.copy(keepScreenOn = false) }
+        runCurrent()
+        assertFalse(vm.uiState.value.settings.keepScreenOn, "the next save works")
+    }
+
+    @Test
+    fun `a save that is cancelled with the view model is not logged as a failure`() = runTest {
+        val own = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
+        val vm = ViewerViewModel(
+            connection = connection,
+            sessions = sessions,
+            pictures = pictures,
+            settingsStore = settingsStore.apply { updateHangs = true },
+            activeNetwork = { null },
+            log = { message, _ -> logged += message },
+            scope = own,
+        )
+        vm.updateSettings { it.copy(lightOn = false) }
+        runCurrent()
+
+        own.cancel()
+        runCurrent()
+
+        assertEquals(emptyList(), logged)
+    }
+
+    @Test
+    fun `the LED setting is sent once when the session first streams and not before`() = runTest {
+        val vm = viewModel()
+        settingsStore.current.value = ViewerSettings(lightOn = false)
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        assertEquals(emptyList(), sessions.created[0].ledCalls, "still connecting")
+
+        sessions.created[0].state.value = SessionState.Streaming
+        runCurrent()
+
+        assertEquals(listOf(false), sessions.created[0].ledCalls)
+    }
+
+    @Test
+    fun `the LED is sent on when the setting is on, which is the default`() = runTest {
+        streamingViewModel()
+
+        assertEquals(listOf(true), sessions.created[0].ledCalls)
+    }
+
+    @Test
+    fun `a change of the light setting while streaming is sent and an unchanged one is not`() = runTest {
+        val vm = streamingViewModel()
+
+        vm.updateSettings { it.copy(lightOn = false) }
+        runCurrent()
+        vm.updateSettings { it.copy(circularMask = true) }
+        runCurrent()
+        vm.updateSettings { it.copy(lightOn = false) }
+        runCurrent()
+        vm.updateSettings { it.copy(lightOn = true) }
+        runCurrent()
+
+        assertEquals(listOf(true, false, true), sessions.created[0].ledCalls)
+    }
+
+    @Test
+    fun `streaming again after a reconnect does not send the same LED value twice`() = runTest {
+        streamingViewModel()
+        val session = sessions.created[0]
+
+        session.state.value = SessionState.Reconnecting
+        runCurrent()
+        session.state.value = SessionState.Streaming
+        runCurrent()
+
+        assertEquals(listOf(true), session.ledCalls)
+    }
+
+    @Test
+    fun `a light change made while reconnecting is sent when the session streams again`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.state.value = SessionState.Reconnecting
+        runCurrent()
+
+        vm.updateSettings { it.copy(lightOn = false) }
+        runCurrent()
+        assertEquals(listOf(true), session.ledCalls, "nothing is sent into a session that is not streaming")
+
+        session.state.value = SessionState.Streaming
+        runCurrent()
+        assertEquals(listOf(true, false), session.ledCalls)
+    }
+
+    @Test
+    fun `every new session sends the LED setting again`() = runTest {
+        streamingViewModel()
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+        sessions.created[1].state.value = SessionState.Streaming
+        runCurrent()
+
+        assertEquals(listOf(true), sessions.created[1].ledCalls)
+    }
+
+    @Test
+    fun `an LED command the scope did not acknowledge is logged, the session goes on and the next streaming tries again`() =
+        runTest {
+            val vm = viewModel()
+            connection.state.value = SCOPE_WIFI
+            vm.onStart()
+            runCurrent()
+            val session = sessions.created[0]
+            session.ledAcknowledged = false
+            session.state.value = SessionState.Streaming
+            runCurrent()
+
+            assertEquals(listOf(true), session.ledCalls)
+            assertTrue("The scope did not acknowledge the LED setting" in logged, "$logged")
+            assertEquals(0, session.stops)
+            assertEquals(SessionState.Streaming, vm.uiState.value.session)
+
+            session.ledAcknowledged = true
+            session.state.value = SessionState.Reconnecting
+            runCurrent()
+            session.state.value = SessionState.Streaming
+            runCurrent()
+            assertEquals(listOf(true, true), session.ledCalls)
+
+            vm.updateSettings { it.copy(lightOn = false) }
+            runCurrent()
+            assertEquals(listOf(true, true, false), session.ledCalls, "later changes still go out")
+        }
+
+    @Test
+    fun `an exception from the LED command is logged and neither ends the session nor stops later changes`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        val session = sessions.created[0]
+        session.ledFailure = IllegalStateException("socket closed")
+        session.state.value = SessionState.Streaming
+        runCurrent()
+
+        assertTrue("Setting the scope's LED failed" in logged, "$logged")
+        assertEquals(0, session.stops)
+        assertEquals(SessionState.Streaming, vm.uiState.value.session)
+        assertEquals(1, sessions.created.size)
+
+        session.ledFailure = null
+        vm.updateSettings { it.copy(lightOn = false) }
+        runCurrent()
+        assertEquals(listOf(true, false), session.ledCalls)
+    }
+
+    @Test
+    fun `stopping the session while an LED command waits for its reply is not logged as a failure`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        val session = sessions.created[0]
+        session.ledHangs = true
+        session.state.value = SessionState.Streaming
+        runCurrent()
+        assertEquals(listOf(true), session.ledCalls)
+
+        vm.onStop(changingConfigurations = false)
+        runCurrent()
+
+        assertEquals(1, session.stops)
+        assertEquals(emptyList(), logged)
+    }
+
     @Test
     fun `an unexpected error inside the session fails the session and not the app`() {
         val uncaught = mutableListOf<Throwable>()
@@ -789,6 +1109,7 @@ class ViewerViewModelTest {
                 ScopeViewerSession(ScopeSession(SessionConfig(address = address), boom, sessionScope))
             },
             pictures = pictures,
+            settingsStore = settingsStore,
             activeNetwork = { null },
             log = { message, _ -> logged += message },
             scope = scope,
