@@ -73,10 +73,13 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property framesPerSecond complete frames per second the session received over the last two seconds.
  * @property decodeFailures frames that arrived but did not decode and were skipped.
  * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
- * @property connectionLost the link has been reconnecting for [CONNECTION_LOST_AFTER] without streaming again; the app
- * still keeps trying, and a returning picture clears this at once.
- * @property frameStale no new picture has been shown for [FRAME_STALE_AFTER], whatever the session still says; true
- * as well before the first picture of a run.
+ * @property connectionLost the viewer has been kept up without the link streaming for [CONNECTION_LOST_AFTER]:
+ * the network lost, searched for or rejoined, or the session not yet started, connecting, reconnecting or failed, all
+ * counted as one outage from its first moment. It is not set while the app is off screen or a VPN or missing permission
+ * has the Connect screen up. The app still keeps trying, and streaming again clears it at once.
+ * @property frameStale no new picture has been shown for [FRAME_STALE_AFTER], whatever the session still says. It is
+ * false for the first [FRAME_STALE_AFTER] after the view model starts or a session begins, whether or not a picture
+ * has been shown yet; callers that need a picture check for one separately (the shutter does).
  * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
  * @property battery the scope's last battery status in this session, or null before the first.
  * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
