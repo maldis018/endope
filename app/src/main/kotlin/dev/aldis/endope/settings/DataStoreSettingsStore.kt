@@ -11,26 +11,34 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.preferencesDataStoreFile
 import java.io.File
 import java.io.IOException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 
 private const val FILE_NAME = "viewer_settings"
 private const val TAG = "SettingsStore"
+
+/** How long to wait before reading again after a read failed. */
+private val RETRY_READ_AFTER = 5.seconds
 
 /**
  * [SettingsStore] on a Preferences DataStore in the file "viewer_settings". Make one instance per process (the app's
  * container does): two DataStores on one file fail.
  *
  * A file that cannot be read is treated as empty, and a value that cannot be read falls back to its default; both are
- * logged and neither stops the app. Writes can still fail with an [IOException], which [update] passes on.
+ * logged and neither stops the app. A read that fails with an [IOException] shows the defaults and is tried again
+ * after [retryReadAfter], so the settings follow the store again once it can be read. Writes can still fail with an [IOException], which [update] passes on.
  */
 class DataStoreSettingsStore internal constructor(
     private val store: DataStore<Preferences>,
     private val log: (String, Throwable?) -> Unit,
+    private val retryReadAfter: Duration = RETRY_READ_AFTER,
 ) : SettingsStore {
     constructor(context: Context) : this(
         createSettingsDataStore(
@@ -42,10 +50,12 @@ class DataStoreSettingsStore internal constructor(
     )
 
     override val settings: Flow<ViewerSettings> = store.data
-        .catch { e ->
-            if (e !is IOException) throw e
+        .retryWhen { e, _ ->
+            if (e !is IOException) return@retryWhen false
             log("Reading the settings failed, using the defaults", e)
             emit(emptyPreferences())
+            delay(retryReadAfter)
+            true
         }
         .map { it.toViewerSettings(log) }
 

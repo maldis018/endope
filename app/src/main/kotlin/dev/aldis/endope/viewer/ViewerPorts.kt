@@ -96,7 +96,7 @@ class ScopeViewerSession(private val session: ScopeSession) : ViewerSession {
 
 /**
  * Sessions on the real network: sockets bound to the Wi-Fi network, default timings. The session does not turn the LED
- * on at connect: the view model sends the LED setting once the session streams, so a scope set to dark stays dark.
+ * on at connect: the view model sends the LED setting whenever the session streams, so a scope set to dark stays dark.
  */
 class ScopeSessionFactory : SessionFactory {
     override fun create(network: Network, address: CameraAddress, scope: CoroutineScope): ViewerSession =

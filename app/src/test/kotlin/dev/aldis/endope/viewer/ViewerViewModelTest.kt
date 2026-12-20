@@ -984,16 +984,24 @@ class ViewerViewModelTest {
     }
 
     @Test
-    fun `streaming again after a reconnect does not send the same LED value twice`() = runTest {
-        streamingViewModel()
+    fun `every return to streaming sends the LED setting again even when it is unchanged`() = runTest {
+        val vm = streamingViewModel()
         val session = sessions.created[0]
+        vm.updateSettings { it.copy(lightOn = false) }
+        runCurrent()
+        assertEquals(listOf(true, false), session.ledCalls)
 
         session.state.value = SessionState.Reconnecting
         runCurrent()
         session.state.value = SessionState.Streaming
         runCurrent()
+        assertEquals(listOf(true, false, false), session.ledCalls, "a scope that restarted has its LED on again")
 
-        assertEquals(listOf(true), session.ledCalls)
+        session.state.value = SessionState.Failed("network unavailable")
+        runCurrent()
+        session.state.value = SessionState.Streaming
+        runCurrent()
+        assertEquals(listOf(true, false, false, false), session.ledCalls)
     }
 
     @Test
