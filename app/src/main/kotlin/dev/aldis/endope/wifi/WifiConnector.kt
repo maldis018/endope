@@ -13,6 +13,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PatternMatcher
+import android.system.ErrnoException
+import android.system.OsConstants
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -51,6 +53,14 @@ class WifiConnector(context: Context) {
      * the specifier path.
      */
     fun connect() = link.connect()
+
+    /**
+     * True when the app may not use [network] because a VPN holds its traffic: an always-on VPN without bypass makes
+     * `Network.bindSocket` fail with EPERM, so no socket can reach the scope. Tries a throwaway socket, closed either
+     * way. False also when binding fails for another reason.
+     */
+    fun vpnBlocks(network: Network): Boolean =
+        bindingRefused(network::bindSocket, { (it as? ErrnoException)?.errno }, OsConstants.EPERM)
 
     /** Unregisters callbacks and releases any requested network; state goes to Idle. Safe to call twice. */
     fun release() = link.release()
