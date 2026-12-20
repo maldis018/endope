@@ -1,16 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Endope</string>
-    <string name="connect_status_idle">Turn on the scope and tap Connect</string>
     <string name="connect_button">Connect</string>
     <string name="connect_button_retry">Try again</string>
-    <string name="connect_status_searching">Looking for Suear-XXXX</string>
-    <string name="connect_status_not_found">Scope not found. Is it on? Tap Try again.</string>
-    <string name="connect_status_declined">The connection was declined. Tap Connect and accept the prompt.</string>
-    <string name="connect_status_wifi_off">Wi-Fi is off. Turn it on and try again.</string>
-    <string name="connect_status_permission_denied">Endope needs permission to find the scope\'s Wi-Fi. Allow it and try again.</string>
-    <string name="connect_status_lost">Lost the connection to the scope</string>
-    <string name="connect_status_vpn">A VPN is blocking the scope. Exclude Endope in your VPN\'s split tunneling, or turn the VPN off.</string>
+    <string name="connect_helper_wifi_settings">Open Wi-Fi settings</string>
+    <string name="connect_helper_app_settings">Open app settings</string>
+    <string name="connect_helper_vpn_settings">Open VPN settings</string>
+    <string name="connect_status_idle">Ready to connect</string>
+    <string name="connect_detail_idle">Turn on the scope, then tap Connect.</string>
+    <string name="connect_status_searching">Looking for your scope</string>
+    <string name="connect_detail_searching">Looking for Suear-XXXX. Keep the scope on and close by.</string>
+    <string name="connect_status_not_found">Scope not found</string>
+    <string name="connect_detail_not_found">Check that the scope is on and close by, then try again.</string>
+    <string name="connect_status_declined">Connection declined</string>
+    <string name="connect_detail_declined">Try again and accept the prompt to join the scope\'s Wi-Fi.</string>
+    <string name="connect_status_wifi_off">Wi-Fi is off</string>
+    <string name="connect_detail_wifi_off">Turn on Wi-Fi, then try again.</string>
+    <string name="connect_status_permission_denied">Permission needed</string>
+    <string name="connect_detail_permission_denied">Endope needs it to find the scope\'s Wi-Fi. Allow it, then try again.</string>
+    <string name="connect_status_lost">Connection lost</string>
+    <string name="connect_detail_lost">Check that the scope is still on and close by, then try again.</string>
+    <string name="connect_status_vpn">A VPN is in the way</string>
+    <string name="connect_detail_vpn">Turn off the VPN, or exclude Endope from it, then try again.</string>
     <string name="viewer_picture_description">Live picture from the scope</string>
     <string name="viewer_readout">%1$s  %2$s fps</string>
     <string name="viewer_state_connecting">Connecting</string>
@@ -23,6 +34,8 @@
     <string name="viewer_battery_description">Battery %1$s</string>
     <string name="viewer_battery_unknown_description">Battery level unknown</string>
     <string name="viewer_charging_description">Charging</string>
+    <string name="viewer_battery_charging_description">Battery %1$s, charging</string>
+    <string name="viewer_status_description">%1$s. %2$s</string>
     <string name="viewer_quality_streaming">Streaming</string>
     <string name="viewer_quality_reconnecting">Reconnecting</string>
     <string name="viewer_quality_down">Not connected</string>
@@ -45,6 +58,8 @@
     <string name="settings_snapshot_as_seen_detail">Save the picture upright and masked as on screen. Off saves the original from the scope.</string>
     <string name="settings_reset_calibration">Reset calibration</string>
     <string name="settings_debug">Debug</string>
+    <string name="settings_debug_expanded">Expanded</string>
+    <string name="settings_debug_collapsed">Collapsed</string>
     <string name="settings_debug_fps">Frames per second: %1$s</string>
     <string name="settings_debug_dropped">Frames dropped: %1$d</string>
     <string name="settings_debug_accel">Accelerometer: %1$s</string>
