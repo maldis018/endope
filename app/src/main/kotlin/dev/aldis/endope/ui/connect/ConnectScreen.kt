@@ -201,7 +201,10 @@ private fun ConnectActions(
     }
 }
 
-/** Opens the system settings page for a helper link. A phone without that page logs it and stays on the screen. */
+/**
+ * Opens the system settings page for a helper link. A phone whose Settings app lacks that page gets the main Settings
+ * screen instead, so the tap always goes somewhere; only a phone with no Settings at all logs it and stays put.
+ */
 @Composable
 private fun rememberSettingsOpener(): (ConnectHelper) -> Unit {
     val context = LocalContext.current
@@ -218,7 +221,12 @@ private fun rememberSettingsOpener(): (ConnectHelper) -> Unit {
             try {
                 context.startActivity(intent)
             } catch (e: ActivityNotFoundException) {
-                Log.w("ConnectScreen", "No settings page for $helper", e)
+                Log.w("ConnectScreen", "No settings page for $helper, opening Settings", e)
+                try {
+                    context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                } catch (e: ActivityNotFoundException) {
+                    Log.w("ConnectScreen", "No Settings app", e)
+                }
             }
         }
     }
