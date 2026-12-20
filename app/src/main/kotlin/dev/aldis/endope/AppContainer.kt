@@ -3,6 +3,10 @@ package dev.aldis.endope
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import dev.aldis.endope.viewer.ScopeConnection
+import dev.aldis.endope.viewer.ScopeSessionFactory
+import dev.aldis.endope.viewer.SessionFactory
+import dev.aldis.endope.viewer.WifiScopeConnection
 import dev.aldis.endope.wifi.WifiConnector
 
 /**
@@ -12,7 +16,11 @@ import dev.aldis.endope.wifi.WifiConnector
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
-    val wifiConnector: WifiConnector by lazy { WifiConnector(appContext) }
+    /** The scope's Wi-Fi: finds the network or asks the system to join it. */
+    val connection: ScopeConnection by lazy { WifiScopeConnection(WifiConnector(appContext)) }
+
+    /** Makes the sessions that talk to the camera over that network. */
+    val sessions: SessionFactory = ScopeSessionFactory()
 
     /**
      * The network the phone is using right now, or null when it has none. Only debug builds use it, to reach a mock

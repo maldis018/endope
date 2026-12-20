@@ -30,7 +30,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
-        // Rotating the phone stops this activity and starts a new one; the session should run through that.
-        if (!isChangingConfigurations) viewModel.onStop()
+        viewModel.onStop(changingConfigurations = isChangingConfigurations)
     }
 }
