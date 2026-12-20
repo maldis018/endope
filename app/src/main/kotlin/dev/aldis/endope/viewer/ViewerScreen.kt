@@ -169,15 +169,17 @@ fun ViewerScreen(
             vertical = rails,
         )
         SnapshotFlash(cameraState.shots)
+        // A stale picture, kept up while the link is being won back, must not be saved as if it were current.
+        val live = quality == ConnectionQuality.Streaming
         val controls = @Composable { modifier: Modifier ->
             SnapshotControls(
                 shutterEnabled = shutterEnabled(
                     hasPicture = frame != null,
                     saving = cameraState.saving,
-                    live = quality == ConnectionQuality.Streaming,
+                    live = live,
                 ),
                 onShutter = {
-                    if (camera.shoot(latestJpeg(), state.settings, rotationDegrees)) {
+                    if (camera.shoot(latestJpeg(), state.settings, rotationDegrees, live)) {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     }
                 },

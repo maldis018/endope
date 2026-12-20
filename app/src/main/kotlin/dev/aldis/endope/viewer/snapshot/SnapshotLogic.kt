@@ -15,7 +15,7 @@ import kotlin.math.sin
  * The shutter works when there is a picture to save, the one before it is not still being saved, and the link is [live]
  * (streaming), so a stale picture kept up while reconnecting is not saved as if it were current.
  */
-internal fun shutterEnabled(hasPicture: Boolean, saving: Boolean, live: Boolean = true): Boolean =
+internal fun shutterEnabled(hasPicture: Boolean, saving: Boolean, live: Boolean): Boolean =
     hasPicture && !saving && live
 
 /**

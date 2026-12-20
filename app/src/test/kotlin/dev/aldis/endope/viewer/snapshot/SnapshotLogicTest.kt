@@ -8,10 +8,14 @@ import kotlin.test.assertFailsWith
 class SnapshotLogicTest {
     @Test
     fun `the shutter works only with a picture and no save in progress`() {
-        assertEquals(true, shutterEnabled(hasPicture = true, saving = false))
-        assertEquals(false, shutterEnabled(hasPicture = false, saving = false), "nothing to save")
-        assertEquals(false, shutterEnabled(hasPicture = true, saving = true), "the last one is still being saved")
-        assertEquals(false, shutterEnabled(hasPicture = false, saving = true))
+        assertEquals(true, shutterEnabled(hasPicture = true, saving = false, live = true))
+        assertEquals(false, shutterEnabled(hasPicture = false, saving = false, live = true), "nothing to save")
+        assertEquals(
+            false,
+            shutterEnabled(hasPicture = true, saving = true, live = true),
+            "the last one is still being saved",
+        )
+        assertEquals(false, shutterEnabled(hasPicture = false, saving = true, live = true))
     }
 
     @Test
