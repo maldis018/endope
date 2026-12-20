@@ -69,6 +69,8 @@ class ViewerStatusTest {
         assertEquals(ReadoutLabel.CannotDecode, readoutLabel(net, SessionState.Streaming, false, 5))
         assertEquals(ReadoutLabel.Live, readoutLabel(net, SessionState.Streaming, true, 5), "some pictures did decode")
         assertEquals(ReadoutLabel.Live, readoutLabel(net, SessionState.Streaming, false, 0), "no failures yet")
+        assertEquals(ReadoutLabel.Connecting, readoutLabel(net, SessionState.Connecting, false, 5), "not streaming yet")
+        assertEquals(ReadoutLabel.Reconnecting, readoutLabel(net, SessionState.Reconnecting, false, 5))
     }
 
     @Test

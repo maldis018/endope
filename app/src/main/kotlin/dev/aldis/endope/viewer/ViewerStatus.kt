@@ -79,13 +79,11 @@ fun readoutLabel(
  */
 fun isVpnBlockFailure(reason: String): Boolean = "EPERM" in reason || "Operation not permitted" in reason
 
-/** The frame rate for the readout, one decimal. Anything that is not a positive number reads as zero. */
-fun formatFps(framesPerSecond: Double): String =
-    if (framesPerSecond.isFinite() && framesPerSecond > 0) {
-        String.format(Locale.ROOT, "%.1f", framesPerSecond)
-    } else {
-        "0.0"
-    }
+/** The frame rate for the readout, one decimal. Anything that is not a finite number, or is below zero, reads as zero. */
+fun formatFps(framesPerSecond: Double): String {
+    val fps = if (framesPerSecond.isFinite()) maxOf(framesPerSecond, 0.0) else 0.0
+    return String.format(Locale.ROOT, "%.1f", fps)
+}
 
 /** The camera to talk to: the real scope, unless a debug build was given another host for the mock camera. */
 fun cameraAddressFor(hostOverride: String?): CameraAddress {
