@@ -10,13 +10,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconToggleButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,6 +36,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import dev.aldis.endope.R
@@ -48,8 +51,14 @@ private const val DISABLED_ALPHA = 0.4f
 private const val TOGGLE_OFF_ALPHA = 0.5f
 private const val TAG = "SnapshotControls"
 
+/** The shutter's diameter in dp, the widest control; the landscape rail is sized from it. */
+internal const val SHUTTER_SIZE_DP = 76f
+
 /**
- * The shutter with the thumbnail of the last picture on its left and the auto-rotate toggle on its right.
+ * The shutter with the thumbnail of the last picture before it and the auto-rotate toggle after it: left to right, or
+ * top to bottom when [vertical] (the landscape layout puts the column down the right side).
+ *
+ * Every control is at least 48 dp square and says what it does to TalkBack.
  *
  * @param shutterEnabled whether the shutter works (see [shutterEnabled])
  * @param thumbnailUri the content URI of the last saved picture, or null before the first
@@ -63,25 +72,43 @@ internal fun SnapshotControls(
     autoRotate: Boolean,
     onAutoRotateChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    vertical: Boolean = false,
 ) {
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(24.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
+    val controls = @Composable {
         Thumbnail(thumbnailUri, onThumbnail)
         Shutter(shutterEnabled, onShutter)
-        IconToggleButton(
-            checked = autoRotate,
-            onCheckedChange = onAutoRotateChange,
-            modifier = Modifier.size(56.dp),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_auto_rotate),
-                contentDescription = stringResource(R.string.snapshot_auto_rotate),
-                tint = Color.White.copy(alpha = if (autoRotate) 1f else TOGGLE_OFF_ALPHA),
-            )
-        }
+        AutoRotateToggle(autoRotate, onAutoRotateChange)
+    }
+    if (vertical) {
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) { controls() }
+    } else {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) { controls() }
+    }
+}
+
+/** A switch, not a checkbox, since it turns a setting on and off; TalkBack adds its on/off state. */
+@Composable
+private fun AutoRotateToggle(autoRotate: Boolean, onChange: (Boolean) -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(56.dp)
+            .clip(CircleShape)
+            .toggleable(value = autoRotate, role = Role.Switch, onValueChange = onChange),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(R.drawable.ic_auto_rotate),
+            contentDescription = stringResource(R.string.snapshot_auto_rotate),
+            tint = Color.White.copy(alpha = if (autoRotate) 1f else TOGGLE_OFF_ALPHA),
+        )
     }
 }
 
@@ -90,11 +117,13 @@ private fun Shutter(enabled: Boolean, onClick: () -> Unit) {
     val description = stringResource(R.string.snapshot_shutter)
     Box(
         modifier = Modifier
-            .size(76.dp)
+            .size(SHUTTER_SIZE_DP.dp)
             .alpha(if (enabled) 1f else DISABLED_ALPHA)
             .clip(CircleShape)
             .border(4.dp, Color.White, CircleShape)
-            .clickable(enabled = enabled, role = Role.Button, onClickLabel = description, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            // The control has no text, so the name is its description; a disabled shutter is announced as disabled.
+            .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
         Box(Modifier.size(58.dp).background(Color.White, CircleShape))
@@ -113,17 +142,20 @@ private fun Thumbnail(uri: String?, onClick: (String) -> Unit) {
         value = withContext(Dispatchers.IO) { loadThumbnail(context, uri) }
     }
     val shape = RoundedCornerShape(8.dp)
+    val description = stringResource(R.string.snapshot_thumbnail)
     Box(
         modifier = Modifier
             .size(56.dp)
             .clip(shape)
             .border(2.dp, Color.White, shape)
-            .clickable(role = Role.Button) { onClick(uri) },
+            .clickable(role = Role.Button) { onClick(uri) }
+            // On the button, not the image, so it is there while the thumbnail is still loading.
+            .semantics { contentDescription = description },
     ) {
         bitmap?.let {
             Image(
                 bitmap = it,
-                contentDescription = stringResource(R.string.snapshot_thumbnail),
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
