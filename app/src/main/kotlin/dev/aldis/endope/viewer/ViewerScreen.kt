@@ -61,7 +61,7 @@ import kotlinx.coroutines.launch
  * The viewer: the newest picture on black, kept upright by the roll filter (see [ScopePicture]) with pinch zoom, pan,
  * double-tap reset and long-press calibration, with the translucent top bar over it, the settings sheet behind the
  * bar's button, a chip while the link is being won back (the last picture stays up, dimmed), a one-time low-battery
- * snackbar, the screen held on while streaming, and at the bottom the shutter (see [rememberSnapshotCamera]) with the
+ * snackbar, the screen held on while streaming, and at the bottom the shutter (see [SnapshotViewModel]) with the
  * thumbnail of the last picture and the auto-rotate toggle.
  *
  * @param onSettingsChange applies a change to the stored viewer settings, from the sheet, from the auto-rotate toggle
@@ -85,7 +85,13 @@ fun ViewerScreen(
     val cameraState by camera.state.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
     val saveFailed = stringResource(R.string.snapshot_failed)
-    LaunchedEffect(camera) { camera.failures.collect { snackbarHost.showSnackbar(saveFailed) } }
+    LaunchedEffect(camera) {
+        while (true) {
+            camera.awaitFailure()
+            snackbarHost.showSnackbar(saveFailed)
+            camera.failureShown()
+        }
+    }
     var rotationDegrees by remember { mutableFloatStateOf(0f) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()

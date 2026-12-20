@@ -15,6 +15,14 @@ class SnapshotLogicTest {
     }
 
     @Test
+    fun `the flash is due only for a shot taken while the screen was up`() {
+        assertEquals(false, flashDue(shotsAtStart = 0, shots = 0), "nothing shot yet")
+        assertEquals(false, flashDue(shotsAtStart = 3, shots = 3), "a screen rebuilt after earlier shots")
+        assertEquals(true, flashDue(shotsAtStart = 0, shots = 1), "the first shot")
+        assertEquals(true, flashDue(shotsAtStart = 3, shots = 4), "a shot after the screen came back")
+    }
+
+    @Test
     fun `an unturned frame keeps its own size`() {
         assertEquals(SnapshotSize(480, 480), snapshotSize(480, 480, 0.0, masked = false))
         assertEquals(SnapshotSize(640, 480), snapshotSize(640, 480, 0.0, masked = false))
