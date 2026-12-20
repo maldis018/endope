@@ -9,40 +9,64 @@ import dev.aldis.endope.wifi.ScopeNetwork
 // The viewer's chrome (top bar, chip, snackbar, screen lock) is drawn by Compose; every decision behind it lives here as
 // a plain function, so the rules run in JVM tests.
 
-/** How well the link to the scope is doing: the dot in the top bar is green, amber or grey. */
-enum class ConnectionQuality { Streaming, Reconnecting, Down }
+/**
+ * How well the link to the scope is doing: the dot in the top bar is green, amber, red or grey. [Lost] is
+ * [Reconnecting] that has gone on for too long; the app still keeps trying.
+ */
+enum class ConnectionQuality { Streaming, Reconnecting, Lost, Down }
 
 /**
  * The link quality from the network and the session. Streaming needs both up. A search or a lost network, and a session
  * that is connecting, reconnecting or failed, are amber because the app is winning the link back by itself: the view model
  * starts a failed session again after a pause, and a failure that retrying cannot fix (a VPN) leaves the viewer for the
  * Connect screen. Nothing running is grey.
+ *
+ * When [connectionLost] says the amber state has lasted too long (the view model times it), it is [ConnectionQuality.Lost]
+ * instead. The flag changes nothing else: a streaming or stopped link is never lost.
  */
-fun connectionQuality(network: ScopeNetwork, session: SessionState): ConnectionQuality = when (network) {
-    is ScopeNetwork.Connected -> when (session) {
-        SessionState.Streaming -> ConnectionQuality.Streaming
-        SessionState.Connecting, SessionState.Reconnecting, is SessionState.Failed -> ConnectionQuality.Reconnecting
-        SessionState.Idle -> ConnectionQuality.Down
+fun connectionQuality(
+    network: ScopeNetwork,
+    session: SessionState,
+    connectionLost: Boolean = false,
+): ConnectionQuality {
+    val quality = when (network) {
+        is ScopeNetwork.Connected -> when (session) {
+            SessionState.Streaming -> ConnectionQuality.Streaming
+            SessionState.Connecting, SessionState.Reconnecting, is SessionState.Failed -> ConnectionQuality.Reconnecting
+            SessionState.Idle -> ConnectionQuality.Down
+        }
+        ScopeNetwork.Searching, ScopeNetwork.Lost -> ConnectionQuality.Reconnecting
+        ScopeNetwork.Idle, is ScopeNetwork.Unavailable -> ConnectionQuality.Down
     }
-    ScopeNetwork.Searching, ScopeNetwork.Lost -> ConnectionQuality.Reconnecting
-    ScopeNetwork.Idle, is ScopeNetwork.Unavailable -> ConnectionQuality.Down
+    return if (quality == ConnectionQuality.Reconnecting && connectionLost) ConnectionQuality.Lost else quality
 }
 
-/** The pill over the picture while the link is being won back. */
-enum class StatusChip { Connecting, Reconnecting }
+/** The pill over the picture while the link is being won back, or after that has taken too long. */
+enum class StatusChip { Connecting, Reconnecting, Lost }
 
 /**
  * The chip to show, or null when the link is not being won back. Without a picture there is nothing to be "reconnecting"
  * to, so the chip says connecting.
  */
 fun statusChipFor(quality: ConnectionQuality, hasPicture: Boolean): StatusChip? = when {
+    quality == ConnectionQuality.Lost -> StatusChip.Lost
     quality != ConnectionQuality.Reconnecting -> null
     hasPicture -> StatusChip.Reconnecting
     else -> StatusChip.Connecting
 }
 
 /** Whether the last picture is shown dimmed: while the link is being won back, so the stale frame reads as stale. */
-fun isPictureDimmed(quality: ConnectionQuality): Boolean = quality == ConnectionQuality.Reconnecting
+fun isPictureDimmed(quality: ConnectionQuality): Boolean =
+    quality == ConnectionQuality.Reconnecting || quality == ConnectionQuality.Lost
+
+/**
+ * The battery to show: the last reading while the link is up, unknown while it is being won back or is lost, since a
+ * reading from before the outage says nothing about the scope now (and would arm the low-battery rule from stale data).
+ */
+fun batteryWhileLinked(battery: Battery?, quality: ConnectionQuality): Battery? = when (quality) {
+    ConnectionQuality.Reconnecting, ConnectionQuality.Lost -> null
+    ConnectionQuality.Streaming, ConnectionQuality.Down -> battery
+}
 
 /** Which battery drawing the top bar uses. */
 enum class BatteryIcon { Unknown, Empty, Low, Half, Full }

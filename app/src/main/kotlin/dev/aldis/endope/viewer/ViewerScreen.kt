@@ -43,6 +43,7 @@ import dev.aldis.endope.R
 import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.viewer.chrome.ConnectionQuality
 import dev.aldis.endope.viewer.chrome.DebugInfo
 import dev.aldis.endope.viewer.chrome.SIDE_RAIL_WIDTH_DP
 import dev.aldis.endope.viewer.chrome.SettingsSheet
@@ -50,6 +51,7 @@ import dev.aldis.endope.viewer.chrome.StatusChip
 import dev.aldis.endope.viewer.chrome.ViewerLayout
 import dev.aldis.endope.viewer.chrome.ViewerTopBar
 import dev.aldis.endope.viewer.chrome.appVersionName
+import dev.aldis.endope.viewer.chrome.batteryWhileLinked
 import dev.aldis.endope.viewer.chrome.connectionQuality
 import dev.aldis.endope.viewer.chrome.isPictureDimmed
 import dev.aldis.endope.viewer.chrome.keepScreenOnFor
@@ -91,12 +93,14 @@ fun ViewerScreen(
 ) {
     LightSystemBarIcons()
     KeepScreenOn(keepScreenOnFor(state.session, state.settings))
-    val quality = connectionQuality(state.network, state.session)
+    val quality = connectionQuality(state.network, state.session, state.connectionLost)
+    // A reading from before an outage says nothing about the scope now.
+    val battery = batteryWhileLinked(state.battery, quality)
     var showSettings by rememberSaveable { mutableStateOf(false) }
     // The sheet is a dialog with its own back handling, but this one must stay out of its way while it is open.
     BackHandler(enabled = !showSettings, onBack = onLeave)
     val snackbarHost = remember { SnackbarHostState() }
-    LowBatterySnackbar(state.battery, snackbarHost)
+    LowBatterySnackbar(battery, snackbarHost)
     val camera = viewModel<SnapshotViewModel>(factory = SnapshotViewModel.Factory).camera
     val cameraState by camera.state.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
@@ -136,21 +140,29 @@ fun ViewerScreen(
                 color = Color.Black.copy(alpha = 0.7f),
                 contentColor = Color.White,
             ) {
-                Text(
-                    text = stringResource(
-                        when (chip) {
-                            StatusChip.Reconnecting -> R.string.viewer_chip_reconnecting
-                            StatusChip.Connecting -> R.string.viewer_chip_connecting
-                        },
-                    ),
+                Column(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                )
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = stringResource(
+                            when (chip) {
+                                StatusChip.Reconnecting -> R.string.viewer_chip_reconnecting
+                                StatusChip.Connecting -> R.string.viewer_chip_connecting
+                                StatusChip.Lost -> R.string.viewer_chip_lost
+                            },
+                        ),
+                    )
+                    if (chip == StatusChip.Lost) {
+                        Text(text = stringResource(R.string.viewer_chip_lost_hint), fontSize = 12.sp)
+                    }
+                }
             }
         }
         // Stacked: a bar across the top and the shutter row at the bottom. Side rails (landscape): the status column
         // on the left and the shutter column on the right, over the black beside the picture.
         ViewerTopBar(
-            battery = state.battery,
+            battery = battery,
             quality = quality,
             onSettings = { showSettings = true },
             modifier = Modifier.align(if (rails) Alignment.CenterStart else Alignment.TopCenter),
@@ -159,7 +171,11 @@ fun ViewerScreen(
         SnapshotFlash(cameraState.shots)
         val controls = @Composable { modifier: Modifier ->
             SnapshotControls(
-                shutterEnabled = shutterEnabled(hasPicture = frame != null, saving = cameraState.saving),
+                shutterEnabled = shutterEnabled(
+                    hasPicture = frame != null,
+                    saving = cameraState.saving,
+                    live = quality == ConnectionQuality.Streaming,
+                ),
                 onShutter = {
                     if (camera.shoot(latestJpeg(), state.settings, rotationDegrees)) {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -232,10 +248,13 @@ private fun KeepScreenOn(keepOn: Boolean) {
 
 @Composable
 private fun readoutText(state: ViewerUiState): String {
-    val label = when (readoutLabel(state.network, state.session, state.frame != null, state.decodeFailures)) {
+    val label = when (
+        readoutLabel(state.network, state.session, state.frame != null, state.decodeFailures, state.connectionLost)
+    ) {
         ReadoutLabel.Connecting -> stringResource(R.string.viewer_state_connecting)
         ReadoutLabel.Live -> stringResource(R.string.viewer_state_live)
         ReadoutLabel.Reconnecting -> stringResource(R.string.viewer_state_reconnecting)
+        ReadoutLabel.ConnectionLost -> stringResource(R.string.viewer_state_lost)
         ReadoutLabel.Stopped -> stringResource(R.string.viewer_state_stopped)
         ReadoutLabel.CannotDecode -> stringResource(R.string.viewer_state_cannot_decode)
         ReadoutLabel.Failed -> stringResource(

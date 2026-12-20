@@ -15,6 +15,12 @@ class SnapshotLogicTest {
     }
 
     @Test
+    fun `the shutter is off while the link is not live`() {
+        assertEquals(false, shutterEnabled(hasPicture = true, saving = false, live = false), "the picture is stale")
+        assertEquals(true, shutterEnabled(hasPicture = true, saving = false, live = true))
+    }
+
+    @Test
     fun `the flash is due only for a shot taken while the screen was up`() {
         assertEquals(false, flashDue(shotsAtStart = 0, shots = 0), "nothing shot yet")
         assertEquals(false, flashDue(shotsAtStart = 3, shots = 3), "a screen rebuilt after earlier shots")
