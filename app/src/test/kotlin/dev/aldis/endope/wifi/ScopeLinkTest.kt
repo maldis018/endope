@@ -5,9 +5,13 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 
 private const val NEARBY = "android.permission.NEARBY_WIFI_DEVICES"
+private const val BSSID = "44:73:07:27:a1:9f"
+private val SCOPE = ScopeAccessPoint("Suear-1b0b", BSSID)
 
 /** A network stand-in: android.net.Network can't be constructed on the JVM. */
 private data class Net(val id: Int)
@@ -23,7 +27,12 @@ private class FakePlatform : WifiPlatform<Net> {
     val registered = mutableListOf<Request>()
     val live get() = registered.filter { !it.cancelled }
 
-    inner class Request(val kind: String, val events: LinkEvents<Net>) : Registration {
+    inner class Request(
+        val kind: String,
+        val events: LinkEvents<Net>,
+        val exact: ScopeAccessPoint?,
+        val giveUpAfter: Duration?,
+    ) : Registration {
         var cancelled = false
 
         override fun cancel() {
@@ -39,17 +48,44 @@ private class FakePlatform : WifiPlatform<Net> {
 
     override fun isGranted(permission: String) = permission in granted
 
-    override fun requestScope(events: LinkEvents<Net>) = register("scope", events)
+    override fun requestScope(events: LinkEvents<Net>, exact: ScopeAccessPoint?, giveUpAfter: Duration?) =
+        register(if (exact == null) "scope" else "exact", events, exact, giveUpAfter)
 
-    override fun holdWifi(events: LinkEvents<Net>) = register("hold", events)
+    override fun holdWifi(events: LinkEvents<Net>) = register("hold", events, null, null)
 
-    private fun register(kind: String, events: LinkEvents<Net>): Registration {
+    /** Identify calls not yet answered, by network; a test answers one with [identified]. */
+    val identifying = mutableListOf<Pair<Net, (ScopeAccessPoint) -> Unit>>()
+
+    override fun identify(network: Net, onIdentified: (ScopeAccessPoint) -> Unit) {
+        identifying += network to onIdentified
+    }
+
+    fun identified(network: Net, accessPoint: ScopeAccessPoint) =
+        identifying.last { it.first == network }.second(accessPoint)
+
+    var stored: ScopeAccessPoint? = null
+
+    override fun loadKnownScope() = stored
+
+    var saves = 0
+
+    override fun saveKnownScope(accessPoint: ScopeAccessPoint?) {
+        stored = accessPoint
+        saves++
+    }
+
+    private fun register(
+        kind: String,
+        events: LinkEvents<Net>,
+        exact: ScopeAccessPoint?,
+        giveUpAfter: Duration?,
+    ): Registration {
         failNextRequest?.let {
             failNextRequest = null
             throw it
         }
         onRegister(events)
-        return Request(kind, events).also { registered += it }
+        return Request(kind, events, exact, giveUpAfter).also { registered += it }
     }
 }
 
@@ -315,7 +351,7 @@ class ScopeLinkTest {
     fun `adopting a probed network connects at once and holds it with the plain Wi-Fi request`() {
         platform.granted.clear()
 
-        assertTrue(link.adopt(Net(5), "Suear-1b0b"))
+        assertTrue(link.adopt(Net(5), ScopeAccessPoint("Suear-1b0b", BSSID)))
 
         assertEquals(LinkState.Connected(Net(5), "Suear-1b0b"), link.state)
         assertEquals(listOf("hold"), platform.registered.map { it.kind })
@@ -385,5 +421,173 @@ class ScopeLinkTest {
 
         assertEquals(LinkState.Connected(Net(1), null), link.state)
         assertEquals(1, platform.live.size)
+    }
+
+    /** A link started after [SCOPE] was remembered in an earlier run. */
+    private fun linkKnowingScope(): ScopeLink<Net> {
+        platform.stored = SCOPE
+        return ScopeLink(platform, sdkInt = 36) { published += it }
+    }
+
+    @Test
+    fun `the camera naming its access point after a dialog connection is remembered and shown`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        platform.identified(Net(1), SCOPE)
+
+        assertEquals(LinkState.Connected(Net(1), "Suear-1b0b"), link.state)
+        assertEquals(SCOPE, platform.stored)
+    }
+
+    @Test
+    fun `the same access point named again is not saved again`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        platform.identified(Net(1), SCOPE)
+        platform.identified(Net(1), SCOPE)
+
+        assertEquals(1, platform.saves)
+    }
+
+    @Test
+    fun `an answer that arrives after the network was lost or released is ignored`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        events().onLost(Net(1))
+        platform.identified(Net(1), SCOPE)
+        assertNull(platform.stored)
+
+        link.connect()
+        events().onAvailable(Net(2))
+        link.release()
+        platform.identified(Net(2), SCOPE)
+        assertNull(platform.stored)
+    }
+
+    @Test
+    fun `a lost network is asked for again by its exact access point, with no time limit, and comes back`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        platform.identified(Net(1), SCOPE)
+
+        events().onLost(Net(1))
+        assertEquals(LinkState.Lost, link.state)
+        val again = platform.live.single()
+        assertEquals("exact", again.kind)
+        assertEquals(SCOPE, again.exact)
+        assertNull(again.giveUpAfter)
+
+        again.events.onAvailable(Net(2))
+        assertEquals(LinkState.Connected(Net(2), null), link.state)
+    }
+
+    @Test
+    fun `a lost network is not asked for again without the permission or with Wi-Fi off`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        platform.identified(Net(1), SCOPE)
+        platform.granted.clear()
+        events().onLost(Net(1))
+        assertEquals(listOf("scope"), platform.registered.map { it.kind })
+
+        platform.granted += NEARBY
+        link.connect()
+        events().onAvailable(Net(2))
+        platform.wifiEnabled = false
+        events().onLost(Net(2))
+        assertEquals(listOf("scope", "exact"), platform.registered.map { it.kind })
+        assertEquals(LinkState.Lost, link.state)
+    }
+
+    @Test
+    fun `a failing request to get a lost network back leaves the state Lost`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        platform.identified(Net(1), SCOPE)
+        platform.failNextRequest = IllegalStateException("too many requests")
+
+        events().onLost(Net(1))
+
+        assertEquals(LinkState.Lost, link.state)
+        assertTrue(platform.live.isEmpty())
+    }
+
+    @Test
+    fun `connect asks for a remembered access point exactly, with a time limit`() {
+        val link = linkKnowingScope()
+
+        link.connect()
+
+        val request = platform.registered.single()
+        assertEquals(SCOPE, request.exact)
+        assertEquals(EXACT_CONNECT_TIMEOUT, request.giveUpAfter)
+        assertEquals(LinkState.Searching, link.state)
+    }
+
+    @Test
+    fun `connect without a remembered access point asks for any scope with no time limit`() {
+        link.connect()
+
+        val request = platform.registered.single()
+        assertNull(request.exact)
+        assertNull(request.giveUpAfter)
+    }
+
+    @Test
+    fun `an exact request that ends without a network forgets the access point, so the next connect asks for any`() {
+        val link = linkKnowingScope()
+        link.connect()
+        events().onUnavailable()
+
+        assertEquals(LinkState.Unavailable(Reason.NotFound), link.state)
+        assertNull(platform.stored)
+
+        link.connect()
+        assertEquals("scope", platform.registered.last().kind)
+    }
+
+    @Test
+    fun `an exact request for a lost network that ends without one goes Unavailable and forgets`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        platform.identified(Net(1), SCOPE)
+        events().onLost(Net(1))
+
+        events().onUnavailable()
+
+        assertEquals(LinkState.Unavailable(Reason.NotFound), link.state)
+        assertNull(platform.stored)
+    }
+
+    @Test
+    fun `a hold request that ends keeps the remembered access point`() {
+        link.adopt(Net(5), SCOPE)
+
+        events().onUnavailable()
+
+        assertEquals(SCOPE, platform.stored)
+    }
+
+    @Test
+    fun `release keeps the remembered access point for the next connect`() {
+        link.adopt(Net(5), SCOPE)
+        link.release()
+
+        link.connect()
+
+        assertEquals(SCOPE, platform.registered.last().exact)
+    }
+
+    @Test
+    fun `an answer about a network the request has since replaced is ignored`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        events().onLost(Net(1))
+        events().onAvailable(Net(2))
+
+        platform.identified(Net(1), SCOPE)
+
+        assertEquals(LinkState.Connected(Net(2), null), link.state)
+        assertNull(platform.stored)
     }
 }
