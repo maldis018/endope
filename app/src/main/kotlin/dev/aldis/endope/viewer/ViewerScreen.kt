@@ -2,6 +2,7 @@ package dev.aldis.endope.viewer
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -14,6 +15,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -43,6 +45,10 @@ import dev.aldis.endope.viewer.chrome.keepScreenOnFor
 import dev.aldis.endope.viewer.chrome.lowBatteryStep
 import dev.aldis.endope.viewer.chrome.statusChipFor
 import dev.aldis.endope.viewer.picture.ScopePicture
+import dev.aldis.endope.viewer.snapshot.SnapshotControls
+import dev.aldis.endope.viewer.snapshot.SnapshotFlash
+import dev.aldis.endope.viewer.snapshot.openSnapshot
+import dev.aldis.endope.viewer.snapshot.rememberSnapshotCamera
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlinx.coroutines.launch
 
@@ -50,16 +56,19 @@ import kotlinx.coroutines.launch
  * The viewer: the newest picture on black, kept upright by the roll filter (see [ScopePicture]) with pinch zoom, pan,
  * double-tap reset and long-press calibration, with the translucent top bar over it, the settings sheet behind the
  * bar's button, a chip while the link is being won back (the last picture stays up, dimmed), a one-time low-battery
- * snackbar, and the screen held on while streaming.
+ * snackbar, the screen held on while streaming, and at the bottom the shutter (see [rememberSnapshotCamera]) with the
+ * thumbnail of the last picture and the auto-rotate toggle.
  *
- * @param onSettingsChange applies a change to the stored viewer settings, from the sheet and from a long-press
- * calibration (which stores the new upright offset)
+ * @param onSettingsChange applies a change to the stored viewer settings, from the sheet, from the auto-rotate toggle
+ * and from a long-press calibration (which stores the new upright offset)
+ * @param latestJpeg the JPEG of the picture shown, as received, for the shutter; null when there is none
  */
 @Composable
 fun ViewerScreen(
     state: ViewerUiState,
     modifier: Modifier = Modifier,
     onSettingsChange: ((ViewerSettings) -> ViewerSettings) -> Unit = {},
+    latestJpeg: () -> ByteArray? = { null },
 ) {
     LightSystemBarIcons()
     KeepScreenOn(keepScreenOnFor(state.session, state.settings))
@@ -67,6 +76,11 @@ fun ViewerScreen(
     var showSettings by rememberSaveable { mutableStateOf(false) }
     val snackbarHost = remember { SnackbarHostState() }
     LowBatterySnackbar(state.battery, snackbarHost)
+    val camera = rememberSnapshotCamera(snackbarHost)
+    var rotationDegrees by remember { mutableFloatStateOf(0f) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val noViewer = stringResource(R.string.snapshot_no_viewer)
 
     Box(modifier = modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
         val frame = state.frame
@@ -78,6 +92,7 @@ fun ViewerScreen(
                 dimmed = isPictureDimmed(quality),
                 onCalibrated = { offset -> onSettingsChange { it.copy(uprightOffsetDegrees = offset) } },
                 modifier = Modifier.fillMaxSize(),
+                onRotationChanged = { rotationDegrees = it },
             )
         }
         statusChipFor(quality, hasPicture = frame != null)?.let { chip ->
@@ -104,13 +119,25 @@ fun ViewerScreen(
             onSettings = { showSettings = true },
             modifier = Modifier.align(Alignment.TopCenter),
         )
-        Text(
-            text = readoutText(state),
-            color = Color.White,
-            fontSize = 12.sp,
-            modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
-        )
-        SnackbarHost(snackbarHost, modifier = Modifier.align(Alignment.BottomCenter))
+        SnapshotFlash(camera.shots)
+        Column(
+            modifier = Modifier.align(Alignment.BottomCenter),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            SnackbarHost(snackbarHost)
+            Text(text = readoutText(state), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
+            SnapshotControls(
+                shutterEnabled = camera.enabled(hasPicture = frame != null),
+                onShutter = { camera.shoot(latestJpeg(), state.settings, rotationDegrees) },
+                thumbnailUri = camera.lastUri,
+                onThumbnail = { uri ->
+                    if (!openSnapshot(context, uri)) scope.launch { snackbarHost.showSnackbar(noViewer) }
+                },
+                autoRotate = state.settings.autoRotate,
+                onAutoRotateChange = { on -> onSettingsChange { it.copy(autoRotate = on) } },
+                modifier = Modifier.padding(bottom = 16.dp),
+            )
+        }
     }
 
     if (showSettings) {
