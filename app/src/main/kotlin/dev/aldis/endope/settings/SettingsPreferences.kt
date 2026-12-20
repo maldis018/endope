@@ -13,6 +13,7 @@ private val FLIP_ROTATION = booleanPreferencesKey("flip_rotation")
 private val UPRIGHT_OFFSET_DEGREES = doublePreferencesKey("upright_offset_degrees")
 private val KEEP_SCREEN_ON = booleanPreferencesKey("keep_screen_on")
 private val LIGHT_ON = booleanPreferencesKey("light_on")
+private val SNAPSHOT_AS_SEEN = booleanPreferencesKey("snapshot_as_seen")
 
 /**
  * Reads the settings. A key that is missing, holds a value of another type, or (for the offset) is not a finite number
@@ -34,6 +35,7 @@ internal fun Preferences.toViewerSettings(log: (String, Throwable?) -> Unit): Vi
         },
         keepScreenOn = read(KEEP_SCREEN_ON, defaults.keepScreenOn, log),
         lightOn = read(LIGHT_ON, defaults.lightOn, log),
+        snapshotAsSeen = read(SNAPSHOT_AS_SEEN, defaults.snapshotAsSeen, log),
     )
 }
 
@@ -45,6 +47,7 @@ internal fun MutablePreferences.putViewerSettings(settings: ViewerSettings) {
     this[UPRIGHT_OFFSET_DEGREES] = settings.uprightOffsetDegrees
     this[KEEP_SCREEN_ON] = settings.keepScreenOn
     this[LIGHT_ON] = settings.lightOn
+    this[SNAPSHOT_AS_SEEN] = settings.snapshotAsSeen
 }
 
 /** Preferences keys are matched by name alone, so a value stored under another type surfaces here as the wrong type. */

@@ -90,6 +90,7 @@ class DataStoreSettingsStoreTest {
             uprightOffsetDegrees = -37.25,
             keepScreenOn = false,
             lightOn = false,
+            snapshotAsSeen = false,
         )
         val first = newStore()
         first.update { changed }
