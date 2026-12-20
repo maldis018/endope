@@ -1,0 +1,85 @@
+package dev.aldis.endope.viewer
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import dev.aldis.endope.R
+import dev.aldis.endope.protocol.SessionState
+
+/**
+ * The bare viewer: the newest picture centered and scaled to fit on black, and a small readout of the session state
+ * and frame rate. No controls yet.
+ */
+@Composable
+fun ViewerScreen(state: ViewerUiState, modifier: Modifier = Modifier) {
+    LightSystemBarIcons()
+    Box(modifier = modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+        val frame = state.frame
+        if (frame != null) {
+            Image(
+                bitmap = frame,
+                contentDescription = stringResource(R.string.viewer_picture_description),
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit,
+            )
+        }
+        Text(
+            text = readoutText(state),
+            color = Color.White,
+            fontSize = 12.sp,
+            modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
+        )
+    }
+}
+
+@Composable
+private fun readoutText(state: ViewerUiState): String {
+    val label = when (readoutLabel(state.session)) {
+        ReadoutLabel.Connecting -> stringResource(R.string.viewer_state_connecting)
+        ReadoutLabel.Live -> stringResource(R.string.viewer_state_live)
+        ReadoutLabel.Reconnecting -> stringResource(R.string.viewer_state_reconnecting)
+        ReadoutLabel.Stopped -> stringResource(R.string.viewer_state_stopped)
+        ReadoutLabel.Failed -> stringResource(
+            R.string.viewer_state_failed,
+            (state.session as? SessionState.Failed)?.reason.orEmpty(),
+        )
+    }
+    return stringResource(R.string.viewer_readout, label, formatFps(state.framesPerSecond))
+}
+
+/** The viewer is black under the system bars, so their icons must be light whatever the system theme is. */
+@Composable
+private fun LightSystemBarIcons() {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = (view.context as? android.app.Activity)?.window
+        if (window == null) {
+            onDispose {}
+        } else {
+            val controller = WindowCompat.getInsetsController(window, view)
+            val wasLight = controller.isAppearanceLightStatusBars
+            val wasLightNav = controller.isAppearanceLightNavigationBars
+            controller.isAppearanceLightStatusBars = false
+            controller.isAppearanceLightNavigationBars = false
+            onDispose {
+                controller.isAppearanceLightStatusBars = wasLight
+                controller.isAppearanceLightNavigationBars = wasLightNav
+            }
+        }
+    }
+}

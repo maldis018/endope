@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -33,15 +34,17 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import dev.aldis.endope.R
 import dev.aldis.endope.ui.theme.EndopeTheme
+import dev.aldis.endope.viewer.ConnectMessage
 
 /**
  * The screen shown when there is no session: the app icon, one line of status and one primary button.
  *
- * Only the idle state exists for now. The status line and the button are separate composables so later
- * phases can swap in the connecting and failure states without reshaping the layout.
+ * [message] says where the connection stands, from the first launch to a failed or lost connection. While a request
+ * is in flight the button is disabled and a progress indicator shows. The status line and the button are separate
+ * composables so the layout does not change between states.
  */
 @Composable
-fun ConnectScreen(onConnect: () -> Unit, modifier: Modifier = Modifier) {
+fun ConnectScreen(message: ConnectMessage, onConnect: () -> Unit, modifier: Modifier = Modifier) {
     Surface(modifier = modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         BoxWithConstraints(modifier = Modifier.safeDrawingPadding()) {
             val scroll = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
@@ -57,8 +60,8 @@ fun ConnectScreen(onConnect: () -> Unit, modifier: Modifier = Modifier) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(24.dp),
                     ) {
-                        ConnectStatus()
-                        ConnectButton(onConnect)
+                        ConnectStatus(message)
+                        ConnectButton(message, onConnect)
                     }
                 }
             } else {
@@ -69,8 +72,8 @@ fun ConnectScreen(onConnect: () -> Unit, modifier: Modifier = Modifier) {
                 ) {
                     ConnectIllustration()
                     Spacer(Modifier.size(8.dp))
-                    ConnectStatus()
-                    ConnectButton(onConnect)
+                    ConnectStatus(message)
+                    ConnectButton(message, onConnect)
                 }
             }
         }
@@ -99,30 +102,56 @@ private fun ConnectIllustration(modifier: Modifier = Modifier) {
 private const val ADAPTIVE_CANVAS_TO_VISIBLE = 108f / 72f
 
 @Composable
-private fun ConnectStatus(modifier: Modifier = Modifier) {
-    Text(
-        text = stringResource(R.string.connect_status_idle),
+private fun ConnectStatus(message: ConnectMessage, modifier: Modifier = Modifier) {
+    val text = when (message) {
+        ConnectMessage.Idle -> R.string.connect_status_idle
+        ConnectMessage.Searching -> R.string.connect_status_searching
+        ConnectMessage.NotFound -> R.string.connect_status_not_found
+        ConnectMessage.Declined -> R.string.connect_status_declined
+        ConnectMessage.WifiOff -> R.string.connect_status_wifi_off
+        ConnectMessage.PermissionDenied -> R.string.connect_status_permission_denied
+        ConnectMessage.Lost -> R.string.connect_status_lost
+    }
+    Column(
         modifier = modifier,
-        style = MaterialTheme.typography.titleMedium,
-        textAlign = TextAlign.Center,
-    )
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(
+            text = stringResource(text),
+            style = MaterialTheme.typography.titleMedium,
+            textAlign = TextAlign.Center,
+        )
+        // Keeps its space when hidden so the button does not jump when a search starts.
+        Box(modifier = Modifier.size(32.dp)) {
+            if (message.busy) CircularProgressIndicator()
+        }
+    }
 }
 
 @Composable
-private fun ConnectButton(onConnect: () -> Unit, modifier: Modifier = Modifier) {
-    Button(onClick = onConnect, modifier = modifier) {
-        Text(stringResource(R.string.connect_button))
+private fun ConnectButton(message: ConnectMessage, onConnect: () -> Unit, modifier: Modifier = Modifier) {
+    val label = when (message) {
+        ConnectMessage.NotFound,
+        ConnectMessage.Declined,
+        ConnectMessage.WifiOff,
+        ConnectMessage.PermissionDenied,
+        -> R.string.connect_button_retry
+        else -> R.string.connect_button
+    }
+    Button(onClick = onConnect, enabled = !message.busy, modifier = modifier) {
+        Text(stringResource(label))
     }
 }
 
 @Preview(showBackground = true, widthDp = 360, heightDp = 640)
 @Composable
 private fun ConnectScreenPortraitPreview() {
-    EndopeTheme { ConnectScreen(onConnect = {}) }
+    EndopeTheme { ConnectScreen(message = ConnectMessage.Idle, onConnect = {}) }
 }
 
 @Preview(showBackground = true, widthDp = 640, heightDp = 360)
 @Composable
 private fun ConnectScreenLandscapePreview() {
-    EndopeTheme { ConnectScreen(onConnect = {}) }
+    EndopeTheme { ConnectScreen(message = ConnectMessage.Idle, onConnect = {}) }
 }
