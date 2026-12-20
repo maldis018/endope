@@ -230,3 +230,17 @@ class DebugTextTest {
         assertEquals("none", formatAccel(null))
     }
 }
+
+class SheetBarIconsTest {
+    @Test
+    fun `the status bar icons stay light in both themes because the viewer behind the sheet is black`() {
+        assertFalse(sheetBarIcons(darkTheme = false).darkStatusBarIcons)
+        assertFalse(sheetBarIcons(darkTheme = true).darkStatusBarIcons)
+    }
+
+    @Test
+    fun `the navigation bar icons contrast with the sheet surface`() {
+        assertTrue(sheetBarIcons(darkTheme = false).darkNavigationBarIcons, "light sheet, dark icons")
+        assertFalse(sheetBarIcons(darkTheme = true).darkNavigationBarIcons, "dark sheet, light icons")
+    }
+}
