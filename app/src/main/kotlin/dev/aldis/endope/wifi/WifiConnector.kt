@@ -15,11 +15,17 @@ import android.os.Looper
 import android.os.PatternMatcher
 import android.system.ErrnoException
 import android.system.OsConstants
+import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import dev.aldis.endope.protocol.CameraAddress
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+
+private const val TAG = "WifiConnector"
 
 /**
  * Finds or joins the scope's open Wi-Fi network and holds it while in use, with mobile data left on for everything
@@ -37,7 +43,8 @@ class WifiConnector(context: Context) {
     private val _state = MutableStateFlow<ScopeNetwork>(ScopeNetwork.Idle)
     val state: StateFlow<ScopeNetwork> = _state.asStateFlow()
 
-    private val link = ScopeLink(AndroidWifiPlatform(), Build.VERSION.SDK_INT) { _state.value = it.toScopeNetwork() }
+    private val platform = AndroidWifiPlatform()
+    private val link = ScopeLink(platform, Build.VERSION.SDK_INT) { _state.value = it.toScopeNetwork() }
 
     /**
      * Runtime permissions still needed before [connect] can request a network; empty when none (already on a `Suear-`
@@ -53,6 +60,30 @@ class WifiConnector(context: Context) {
      * the specifier path.
      */
     fun connect() = link.connect()
+
+    /**
+     * Sends a devinfo request to [address] (192.168.1.1, or the debug override) over the current Wi-Fi network, with
+     * sockets bound to that network. If a reply with the right magic, seq and command arrives within [timeout], goes to
+     * Connected(network, ssid) holding a no-internet request, as the already-joined path does, and returns true; the
+     * SSID is the one the reply names, or null. Otherwise leaves the state as it was and returns false. Already
+     * Connected: returns true without probing. Needs no runtime permission and never throws (apart from cancellation).
+     *
+     * A home router at 192.168.1.1 does not count: only the camera answers this protocol.
+     */
+    suspend fun useCurrentWifiIfScope(
+        address: CameraAddress = CameraAddress(),
+        timeout: Duration = 300.milliseconds,
+    ): Boolean {
+        if (state.value is ScopeNetwork.Connected) return true
+        val network = platform.currentWifi()?.network ?: return false
+        val reply = devinfoProbe(network.scopeSocketFactory(), address, timeout) ?: return false
+        return try {
+            link.adopt(network, accessPointOf(reply)?.ssid)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Could not hold the scope's network after it answered", e)
+            false
+        }
+    }
 
     /**
      * True when the app may not use [network] because a VPN holds its traffic: an always-on VPN without bypass makes

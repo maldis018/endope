@@ -4,6 +4,7 @@ import dev.aldis.endope.wifi.ScopeNetwork.Reason
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 private const val NEARBY = "android.permission.NEARBY_WIFI_DEVICES"
@@ -307,6 +308,57 @@ class ScopeLinkTest {
 
         events().onLost(Net(7))
         events().onAvailable(Net(8))
+        assertEquals(LinkState.Lost, link.state)
+    }
+
+    @Test
+    fun `adopting a probed network connects at once and holds it with the plain Wi-Fi request`() {
+        platform.granted.clear()
+
+        assertTrue(link.adopt(Net(5), "Suear-1b0b"))
+
+        assertEquals(LinkState.Connected(Net(5), "Suear-1b0b"), link.state)
+        assertEquals(listOf("hold"), platform.registered.map { it.kind })
+    }
+
+    @Test
+    fun `adopting while connected keeps the live request`() {
+        link.connect()
+        events().onAvailable(Net(1))
+
+        assertTrue(link.adopt(Net(5), null))
+
+        assertEquals(LinkState.Connected(Net(1), null), link.state)
+        assertEquals(1, platform.registered.size)
+    }
+
+    @Test
+    fun `adopting replaces a searching request and ignores its late callbacks`() {
+        link.connect()
+        val dialog = events()
+
+        assertTrue(link.adopt(Net(5), null))
+        dialog.onUnavailable()
+
+        assertEquals(LinkState.Connected(Net(5), null), link.state)
+        assertEquals(listOf("hold"), platform.live.map { it.kind })
+    }
+
+    @Test
+    fun `adopting gives false when the hold request is refused`() {
+        platform.failNextRequest = SecurityException("CHANGE_NETWORK_STATE")
+
+        assertFalse(link.adopt(Net(5), null))
+        assertEquals(LinkState.Unavailable(Reason.PermissionDenied), link.state)
+    }
+
+    @Test
+    fun `an adopted network that is lost goes Lost and stays so when another network turns up`() {
+        link.adopt(Net(5), null)
+
+        events().onLost(Net(5))
+        events().onAvailable(Net(6))
+
         assertEquals(LinkState.Lost, link.state)
     }
 }
