@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,6 +19,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -50,7 +52,16 @@ fun SettingsSheet(
     onChange: ((ViewerSettings) -> ViewerSettings) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    // The sheet is its own window, which would apply the theme's status bar icons (dark on the light theme) over the
+    // black viewer, so it is told which icons to draw.
+    val icons = sheetBarIcons(darkTheme = isSystemInDarkTheme())
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        properties = ModalBottomSheetProperties(
+            isAppearanceLightStatusBars = icons.darkStatusBarIcons,
+            isAppearanceLightNavigationBars = icons.darkNavigationBarIcons,
+        ),
+    ) {
         Column(
             modifier = Modifier
                 .verticalScroll(rememberScrollState())

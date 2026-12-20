@@ -94,6 +94,22 @@ fun lowBatteryStep(armed: Boolean, battery: Battery?): LowBatteryStep {
 fun keepScreenOnFor(session: SessionState, settings: ViewerSettings): Boolean =
     settings.keepScreenOn && session == SessionState.Streaming
 
+/**
+ * Which way the system bar icons are drawn in the settings sheet's own window. [darkStatusBarIcons] true means dark
+ * icons, which is what the window manager calls a light status bar.
+ */
+data class SheetBarIcons(val darkStatusBarIcons: Boolean, val darkNavigationBarIcons: Boolean)
+
+/**
+ * The icons for the system bars while the settings sheet is open. The status bar sits over the scrim on the black viewer
+ * in either theme, so its icons stay light. The navigation bar sits over the sheet, whose surface follows the theme,
+ * so its icons are dark on the light theme and light on the dark one.
+ */
+fun sheetBarIcons(darkTheme: Boolean) = SheetBarIcons(
+    darkStatusBarIcons = false,
+    darkNavigationBarIcons = !darkTheme,
+)
+
 /** The settings with the calibration cleared; every other choice stays. */
 fun resetCalibration(settings: ViewerSettings): ViewerSettings = settings.copy(uprightOffsetDegrees = 0.0)
 
