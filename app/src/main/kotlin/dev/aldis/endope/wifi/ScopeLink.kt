@@ -104,6 +104,20 @@ internal class ScopeLink<N : Any>(
         }
     }
 
+    /**
+     * Holds [network], which a probe found answering as the scope, as the already-joined path does, and returns true
+     * once Connected. Already Connected: keeps that and returns true. Replaces any other request, including one that
+     * is Searching, since the device is on the scope's network after all.
+     *
+     * @param name the scope's SSID when the probe reply named it.
+     */
+    fun adopt(network: N, name: String?): Boolean = synchronized(lock) {
+        if (state is LinkState.Connected) return true
+        cancelAttempt()
+        start(Attempt(joinedNetwork = network), LinkState.Connected(network, name), platform::holdWifi)
+        state is LinkState.Connected
+    }
+
     /** See [WifiConnector.release]. */
     fun release(): Unit = synchronized(lock) {
         cancelAttempt()
