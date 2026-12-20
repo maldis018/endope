@@ -8,7 +8,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -100,10 +101,8 @@ class SnapshotCameraTest {
     }
 
     @Test
-    fun `a failed save reports once, keeps the old thumbnail and leaves the shutter working`() = runTest {
+    fun `a failed save counts one failure, keeps the old thumbnail and leaves the shutter working`() = runTest {
         val camera = camera()
-        val failures = mutableListOf<Unit>()
-        backgroundScope.launch { camera.failures.collect { failures += it } }
         camera.shoot(PICTURE, ORIGINALS, 0f)
         runCurrent()
         val first = camera.state.value.lastUri
@@ -112,35 +111,92 @@ class SnapshotCameraTest {
         camera.shoot(PICTURE, ORIGINALS, 0f)
         runCurrent()
 
-        assertEquals(1, failures.size)
+        assertEquals(1, camera.state.value.failures)
         assertFalse(camera.state.value.saving)
         assertEquals(first, camera.state.value.lastUri, "a failure does not replace the thumbnail")
         assertTrue(camera.enabled(hasPicture = true))
     }
 
     @Test
-    fun `a failure with nobody collecting yet is delivered when a screen does collect`() = runTest {
+    fun `a failure waits for a screen and is delivered to one that appears later`() = runTest {
         val camera = camera()
         writer.failure = IOException("storage full")
         camera.shoot(PICTURE, ORIGINALS, 0f)
         runCurrent()
 
-        val failures = mutableListOf<Unit>()
-        CoroutineScope(StandardTestDispatcher(testScheduler)).launch { camera.failures.collect { failures += it } }
+        var told = false
+        backgroundScope.launch {
+            camera.awaitFailure()
+            told = true
+        }
         runCurrent()
 
-        assertEquals(1, failures.size, "a screen rebuilt after the save still hears about it")
+        assertTrue(told, "a screen rebuilt after the save still hears about it")
+    }
+
+    @Test
+    fun `with no failure waiting a screen is not told anything`() = runTest {
+        val camera = camera()
+        var told = false
+        backgroundScope.launch {
+            camera.awaitFailure()
+            told = true
+        }
+        camera.shoot(PICTURE, ORIGINALS, 0f)
+        runCurrent()
+
+        assertFalse(told, "a successful save is not a failure")
+    }
+
+    @Test
+    fun `a failure stays until its message was shown, so a screen that left mid message hands it on`() = runTest {
+        val camera = camera()
+        writer.failure = IOException("storage full")
+        camera.shoot(PICTURE, ORIGINALS, 0f)
+        runCurrent()
+        val firstScreen = backgroundScope.launch {
+            camera.awaitFailure()
+            awaitCancellation() // showing the message when the tablet turns
+        }
+        runCurrent()
+        firstScreen.cancelAndJoin()
+
+        var told = false
+        backgroundScope.launch {
+            camera.awaitFailure()
+            told = true
+        }
+        runCurrent()
+
+        assertTrue(told)
+        camera.failureShown()
+        assertEquals(0, camera.state.value.failures)
+    }
+
+    @Test
+    fun `each failure needs its own acknowledgement and the count never goes below zero`() = runTest {
+        val camera = camera()
+        writer.failure = IOException("storage full")
+        camera.shoot(PICTURE, ORIGINALS, 0f)
+        runCurrent()
+        camera.shoot(PICTURE, ORIGINALS, 0f)
+        runCurrent()
+        assertEquals(2, camera.state.value.failures)
+
+        camera.failureShown()
+        assertEquals(1, camera.state.value.failures)
+        camera.failureShown()
+        camera.failureShown()
+        assertEquals(0, camera.state.value.failures)
     }
 
     @Test
     fun `a successful save raises no failure`() = runTest {
         val camera = camera()
-        val failures = mutableListOf<Unit>()
-        backgroundScope.launch { camera.failures.collect { failures += it } }
 
         camera.shoot(PICTURE, ORIGINALS, 0f)
         runCurrent()
 
-        assertEquals(0, failures.size)
+        assertEquals(0, camera.state.value.failures)
     }
 }

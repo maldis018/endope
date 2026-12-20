@@ -14,6 +14,13 @@ import kotlin.math.sin
 /** The shutter works when there is a picture to save and the one before it is not still being saved. */
 internal fun shutterEnabled(hasPicture: Boolean, saving: Boolean): Boolean = hasPicture && !saving
 
+/**
+ * Whether the flash is due: only for a shot taken while the screen has been on, that is, when [shots] has risen above
+ * [shotsAtStart], the count the screen found when it appeared. A screen rebuilt after a shot (the tablet turned) finds
+ * the count already above zero and must not flash for it.
+ */
+internal fun flashDue(shotsAtStart: Int, shots: Int): Boolean = shots > shotsAtStart
+
 /** Width and height in pixels of a saved picture. */
 internal data class SnapshotSize(val width: Int, val height: Int)
 

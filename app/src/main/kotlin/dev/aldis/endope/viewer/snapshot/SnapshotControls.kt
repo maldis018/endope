@@ -139,12 +139,16 @@ private fun loadThumbnail(context: android.content.Context, uri: String): ImageB
     null
 }
 
-/** A brief white flash over the whole viewer each time [shots] goes up. Draws nothing and takes no touches. */
+/**
+ * A brief white flash over the whole viewer each time [shots] goes up while this is on screen (see [flashDue]). Draws
+ * nothing and takes no touches.
+ */
 @Composable
 internal fun SnapshotFlash(shots: Int, modifier: Modifier = Modifier) {
     val alpha = remember { Animatable(0f) }
+    val shotsAtStart = remember { shots }
     LaunchedEffect(shots) {
-        if (shots > 0) {
+        if (flashDue(shotsAtStart, shots)) {
             alpha.snapTo(FLASH_PEAK_ALPHA)
             alpha.animateTo(0f, tween(FLASH_MILLIS))
         }

@@ -2,12 +2,10 @@ package dev.aldis.endope.viewer.snapshot
 
 import dev.aldis.endope.settings.ViewerSettings
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -21,17 +19,33 @@ internal class SnapshotCamera(private val taker: SnapshotTaker, private val scop
     /**
      * @property saving a picture is being saved
      * @property lastUri the newest saved picture, whose thumbnail is shown
-     * @property shots how many shots were accepted, so the flash can start again for each
+     * @property shots how many shots were accepted. A screen flashes when this goes up while it is on screen, and
+     *   not for the count it finds when it first appears.
+     * @property failures shots that did not end in a saved picture and whose message the user has not seen yet
      */
-    data class State(val saving: Boolean = false, val lastUri: String? = null, val shots: Int = 0)
+    data class State(
+        val saving: Boolean = false,
+        val lastUri: String? = null,
+        val shots: Int = 0,
+        val failures: Int = 0,
+    )
 
     private val _state = MutableStateFlow(State())
-    private val failureEvents = Channel<Unit>(Channel.UNLIMITED)
 
     val state: StateFlow<State> = _state.asStateFlow()
 
-    /** One item for each shot that did not end in a saved picture. Items wait here until a screen collects them. */
-    val failures: Flow<Unit> = failureEvents.receiveAsFlow()
+    /** Returns when a failure has not been acknowledged by [failureShown], at once if one is waiting already. */
+    suspend fun awaitFailure() {
+        _state.first { it.failures > 0 }
+    }
+
+    /**
+     * The message for the oldest waiting failure was shown. Call this only after it was, so a screen that goes away
+     * before showing it leaves the failure for the next one.
+     */
+    fun failureShown() {
+        _state.update { it.copy(failures = (it.failures - 1).coerceAtLeast(0)) }
+    }
 
     /** Whether [shoot] has an effect now, given whether a picture is up. */
     fun enabled(hasPicture: Boolean): Boolean = shutterEnabled(hasPicture, _state.value.saving)
@@ -52,7 +66,7 @@ internal class SnapshotCamera(private val taker: SnapshotTaker, private val scop
             }
             when (result) {
                 is SnapshotResult.Saved -> _state.update { it.copy(lastUri = result.uri) }
-                SnapshotResult.NoPicture, SnapshotResult.Failed -> failureEvents.trySend(Unit)
+                SnapshotResult.NoPicture, SnapshotResult.Failed -> _state.update { it.copy(failures = it.failures + 1) }
             }
         }
         return true
