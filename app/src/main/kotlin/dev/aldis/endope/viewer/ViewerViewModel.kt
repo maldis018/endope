@@ -1,0 +1,350 @@
+package dev.aldis.endope.viewer
+
+import android.net.Network
+import android.util.Log
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import dev.aldis.endope.EndopeApplication
+import dev.aldis.endope.protocol.SessionState
+import dev.aldis.endope.wifi.ScopeNetwork
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.runningFold
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** How long the scope's Wi-Fi is kept after the app leaves the screen, so switching apps does not re-ask the user. */
+private val NETWORK_HOLD_AFTER_STOP = 60.seconds
+
+/** How long to wait before starting a session again after it failed for a reason other than a VPN. */
+private val RETRY_AFTER_FAILURE = 3.seconds
+
+/**
+ * Everything the screens draw.
+ *
+ * @property network where the Wi-Fi request stands; the Connect screen shows it until it is Connected.
+ * @property session where the scope session stands (Idle while there is no network or the app is stopped).
+ * @property frame the newest decoded picture, or null before the first one of this run.
+ * @property framesPerSecond complete frames per second the session received over the last two seconds.
+ * @property decodeFailures frames that arrived but did not decode and were skipped.
+ * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
+ * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
+ */
+data class ViewerUiState(
+    val network: ScopeNetwork,
+    val session: SessionState,
+    val frame: ImageBitmap?,
+    val framesPerSecond: Double,
+    val decodeFailures: Long = 0,
+    val vpnBlocked: Boolean = false,
+    val keepViewer: Boolean = false,
+)
+
+/** The network state with whether the viewer has been showing: set on Connected, cleared when the request fails. */
+private data class NetworkView(val network: ScopeNetwork, val viewerShown: Boolean)
+
+private data class Picture(val frame: ImageBitmap? = null, val framesPerSecond: Double = 0.0)
+
+/**
+ * Owns the scope session for the viewer. It survives configuration changes, so rotating the phone keeps the session
+ * running; the activity only passes a real stop to [onStop].
+ *
+ * The session runs while the app is in the foreground and the scope's network is up: [onStart] and [onStop] flip the
+ * foreground flag and the session follows, stopping with its sockets closed before the next one starts. A session
+ * that fails is started again after a pause, except when a VPN is the cause, which waits for the user.
+ *
+ * @param scope where all of this runs. Its failures must not crash the app, so give it an exception handler.
+ */
+class ViewerViewModel(
+    private val connection: ScopeConnection,
+    private val sessions: SessionFactory,
+    private val pictures: PictureSource,
+    private val activeNetwork: () -> Network?,
+    private val log: (String, Throwable?) -> Unit,
+    private val scope: CoroutineScope,
+    private val networkHold: Duration = NETWORK_HOLD_AFTER_STOP,
+    private val retryAfterFailure: Duration = RETRY_AFTER_FAILURE,
+) : ViewModel(scope) {
+    private val foreground = MutableStateFlow(false)
+    private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
+    private val picture = MutableStateFlow(Picture())
+    private val vpnBlocked = MutableStateFlow(false)
+
+    /** The decoder's failure count when this run began, so an earlier run's failures do not count against this one. */
+    private val failuresBefore = MutableStateFlow(0L)
+
+    /** The lost network cannot be asked for without the user (a permission is missing), so the viewer steps aside. */
+    private val reconnectDeclined = MutableStateFlow(false)
+
+    /** True from a Connect tap until its probe and request have been issued; a second tap meanwhile is ignored. */
+    private var tapInFlight = false
+
+    /** Bumped by Try again on a network that is already up, so the session starts over on it. */
+    private val attempt = MutableStateFlow(0)
+
+    /** The network of the mock camera in debug builds; null in the normal case, where the connector's state counts. */
+    private val mockNetwork = MutableStateFlow<ScopeNetwork?>(null)
+
+    private val networkView: StateFlow<NetworkView> = combine(connection.state, mockNetwork) { real, mock ->
+        mock ?: real
+    }.runningFold(NetworkView(ScopeNetwork.Idle, viewerShown = false)) { previous, network ->
+        NetworkView(
+            network,
+            viewerShown = when (network) {
+                is ScopeNetwork.Connected -> true
+                ScopeNetwork.Idle, is ScopeNetwork.Unavailable -> false
+                ScopeNetwork.Searching, ScopeNetwork.Lost -> previous.viewerShown
+            },
+        )
+    }.stateIn(scope, SharingStarted.Eagerly, NetworkView(connection.state.value, viewerShown = false))
+
+    private var releaseJob: Job? = null
+
+    /** Debug builds set this from the launch intent; see [cameraAddressFor]. Null means the real scope. */
+    var cameraHostOverride: String? = null
+
+    val uiState: StateFlow<ViewerUiState> = combine(
+        networkView,
+        sessionState,
+        picture,
+        combine(vpnBlocked, reconnectDeclined) { vpn, declined -> vpn to declined },
+        combine(pictures.failures, failuresBefore) { failures, before -> failures - before },
+    ) { view, session, picture, (vpn, declined), failures ->
+        ViewerUiState(
+            network = view.network,
+            session = session,
+            frame = picture.frame,
+            framesPerSecond = picture.framesPerSecond,
+            decodeFailures = failures,
+            vpnBlocked = vpn,
+            keepViewer = view.viewerShown && !vpn && !declined,
+        )
+    }.stateIn(
+        scope,
+        SharingStarted.Eagerly,
+        ViewerUiState(connection.state.value, SessionState.Idle, null, 0.0),
+    )
+
+    init {
+        // One session at a time, keyed on the Network alone: an SSID update on the same network must not restart it.
+        scope.launch {
+            combine(
+                networkView.map { (it.network as? ScopeNetwork.Connected)?.network }.distinctUntilChanged(),
+                foreground,
+                attempt,
+            ) { network, foreground, _ -> network.takeIf { foreground } }
+                .collectLatest { network -> if (network != null) runSessionSafely(network) }
+        }
+        // A network lost while the viewer is in front is asked for again, without waiting for a tap, unless a VPN is
+        // the problem or the request needs a permission the user was never asked for (the probe needs none).
+        scope.launch {
+            combine(networkView, foreground, vpnBlocked) { view, foreground, vpn ->
+                view.network == ScopeNetwork.Lost && view.viewerShown && foreground && !vpn
+            }.distinctUntilChanged().collect { lostInFront ->
+                if (!lostInFront) {
+                    reconnectDeclined.value = false
+                } else if (connection.missingPermissions().isEmpty()) {
+                    connection.connect()
+                } else {
+                    reconnectDeclined.value = true
+                }
+            }
+        }
+    }
+
+    /**
+     * The Connect button. Returns the permissions to ask the user for before the connector can request the network
+     * (then call [onPermissionsAnswered]), or an empty list when nothing is left to ask: the phone was already on the
+     * scope's Wi-Fi, a request was started, or this is a retry on a network that is up.
+     */
+    suspend fun onConnectTapped(): List<String> {
+        if (tapInFlight) return emptyList()
+        tapInFlight = true
+        try {
+            return connectFromTap()
+        } finally {
+            tapInFlight = false
+        }
+    }
+
+    private suspend fun connectFromTap(): List<String> {
+        if (cameraHostOverride != null) {
+            connectToMockCamera()
+            return emptyList()
+        }
+        if (networkView.value.network is ScopeNetwork.Connected) {
+            retry()
+            return emptyList()
+        }
+        if (connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride))) return emptyList()
+        val missing = connection.missingPermissions()
+        if (missing.isEmpty()) connection.connect()
+        return missing
+    }
+
+    /** The user answered the permission prompt; the connector reports a denial as its own state. */
+    fun onPermissionsAnswered() = connection.connect()
+
+    /** The app is on screen: use the scope's Wi-Fi if the phone is already on it, and run the session if it is up. */
+    fun onStart() {
+        releaseJob?.cancel()
+        releaseJob = null
+        foreground.value = true
+        val network = networkView.value.network
+        val unconnected = network == ScopeNetwork.Idle || network is ScopeNetwork.Unavailable
+        if (unconnected && cameraHostOverride == null) {
+            scope.launch { connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride)) }
+        }
+    }
+
+    /**
+     * The app left the screen: stop the session, which closes its sockets. The scope's network is kept for a minute
+     * (the user is probably switching apps or the screen timed out, and asking again shows the system dialog again),
+     * then released, so the phone is not held on an access point with no internet. To change this, edit
+     * [NETWORK_HOLD_AFTER_STOP], or release at once by calling [releaseNetwork] here.
+     *
+     * Rotating the phone stops and restarts the activity ([changingConfigurations]); the session runs through that.
+     */
+    fun onStop(changingConfigurations: Boolean) {
+        if (changingConfigurations) return
+        foreground.value = false
+        releaseJob?.cancel()
+        releaseJob = scope.launch {
+            delay(networkHold)
+            releaseNetwork()
+        }
+    }
+
+    private fun releaseNetwork() {
+        mockNetwork.value = null
+        connection.release()
+    }
+
+    override fun onCleared() {
+        releaseNetwork()
+        super.onCleared()
+    }
+
+    /** Mock camera: use whatever network the phone is on, with no Suear- Wi-Fi to join. */
+    private fun connectToMockCamera() {
+        val active = activeNetwork()
+        mockNetwork.value = if (active != null) {
+            ScopeNetwork.Connected(active, ssid = null)
+        } else {
+            ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+        }
+    }
+
+    /** Starts the session over on the network that is already up, for Try again. */
+    private fun retry() {
+        attempt.update { it + 1 }
+    }
+
+    /** An error out of a session must end that session, never the app or the loop that starts the next one. */
+    private suspend fun runSessionSafely(network: Network) {
+        try {
+            runSession(network)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            log("The session ended with an unexpected error", e)
+            sessionState.value = SessionState.Failed("unexpected error: $e")
+            // Nothing else would start another session: the network, the foreground and the attempt are unchanged.
+            delay(retryAfterFailure)
+            attempt.update { it + 1 }
+        }
+    }
+
+    /** Runs one session on [network] until this coroutine is cancelled, then stops it and waits for its sockets. */
+    private suspend fun runSession(network: Network) {
+        vpnBlocked.value = false
+        if (connection.vpnBlocks(network)) {
+            vpnBlocked.value = true
+            awaitCancellation()
+        }
+        coroutineScope {
+            // The session's own scope: an unexpected error in its run job becomes SessionState.Failed instead of
+            // failing this coroutine and the app with it. It is a child of this scope, so cancelling this ends it.
+            val context = currentCoroutineContext()
+            val sessionScope = CoroutineScope(
+                context + SupervisorJob(context[Job]) +
+                    CoroutineExceptionHandler { _, e -> log("The scope session failed", e) },
+            )
+            val session = sessions.create(network, cameraAddressFor(cameraHostOverride), sessionScope)
+            picture.value = Picture()
+            failuresBefore.value = pictures.failures.value
+            try {
+                session.start()
+                launch {
+                    session.state.collectLatest { state ->
+                        sessionState.value = state
+                        if (state is SessionState.Failed) {
+                            if (isVpnBlockFailure(state.reason)) {
+                                vpnBlocked.value = true
+                            } else {
+                                delay(retryAfterFailure)
+                                session.start()
+                            }
+                        }
+                    }
+                }
+                launch {
+                    session.stats.collect { stats -> picture.update { it.copy(framesPerSecond = stats.framesPerSecond) } }
+                }
+                launch {
+                    // The session's frames drop the oldest when this is slow, so a slow decode skips pictures.
+                    session.frames.collect { received ->
+                        pictures.decode(received)?.let { decoded -> picture.update { it.copy(frame = decoded) } }
+                    }
+                }
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) {
+                    session.stop()
+                    sessionState.value = SessionState.Idle
+                    picture.update { it.copy(framesPerSecond = 0.0) }
+                }
+            }
+        }
+    }
+
+    companion object {
+        val Factory = viewModelFactory {
+            initializer {
+                val container = (this[APPLICATION_KEY] as EndopeApplication).container
+                val handler = CoroutineExceptionHandler { _, e -> Log.e("ViewerViewModel", "Uncaught", e) }
+                ViewerViewModel(
+                    connection = container.connection,
+                    sessions = container.sessions,
+                    pictures = BitmapPictureSource(),
+                    activeNetwork = container::activeNetwork,
+                    log = { message, error -> Log.w("ViewerViewModel", message, error) },
+                    scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + handler),
+                )
+            }
+        }
+    }
+}
