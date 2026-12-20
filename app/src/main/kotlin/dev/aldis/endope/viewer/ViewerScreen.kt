@@ -81,6 +81,8 @@ import kotlinx.coroutines.launch
  * @param onSettingsChange applies a change to the stored viewer settings, from the sheet, from the auto-rotate toggle
  * and from a long-press calibration (which stores the new upright offset)
  * @param latestJpeg the JPEG of the picture shown, as received, for the shutter; null when there is none
+ * @param pictureCurrent whether the picture is current enough to save, read from the live state when the shutter is
+ * tapped (see [ViewerViewModel.isPictureCurrent]); the shutter's look comes from the state drawn
  * @param onLeave Back with no sheet open: leave the viewer for the Connect screen and give the network back. With the
  * sheet open, Back closes the sheet instead (see [SettingsSheet]).
  */
@@ -90,6 +92,7 @@ fun ViewerScreen(
     modifier: Modifier = Modifier,
     onSettingsChange: ((ViewerSettings) -> ViewerSettings) -> Unit = {},
     latestJpeg: () -> ByteArray? = { null },
+    pictureCurrent: () -> Boolean = { false },
     onLeave: () -> Unit = {},
 ) {
     LightSystemBarIcons()
@@ -181,7 +184,7 @@ fun ViewerScreen(
                     live = live,
                 ),
                 onShutter = {
-                    if (camera.shoot(latestJpeg(), state.settings, rotationDegrees, live)) {
+                    if (camera.shoot(latestJpeg(), state.settings, rotationDegrees, live = pictureCurrent())) {
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                     }
                 },
