@@ -3,7 +3,9 @@ package dev.aldis.endope.viewer.chrome
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,11 +20,14 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -37,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import dev.aldis.endope.R
 import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.viewer.formatFps
+import kotlinx.coroutines.launch
 
 /**
  * The settings bottom sheet. Every change goes out through [onChange] as a function from the old settings to the new, so
@@ -50,7 +56,25 @@ fun SettingsSheet(
     onChange: ((ViewerSettings) -> ViewerSettings) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    // The sheet is its own window, which would apply the theme's status bar icons (dark on the light theme) over the
+    // black viewer, so it is told which icons to draw.
+    val icons = sheetBarIcons(darkTheme = isSystemInDarkTheme())
+    val sheetState = rememberModalBottomSheetState()
+    val scope = rememberCoroutineScope()
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        properties = ModalBottomSheetProperties(
+            // The sheet's own Back only collapses a fully expanded sheet to half height; ours closes it at once.
+            shouldDismissOnBackPress = false,
+            isAppearanceLightStatusBars = icons.darkStatusBarIcons,
+            isAppearanceLightNavigationBars = icons.darkNavigationBarIcons,
+        ),
+    ) {
+        BackHandler {
+            // Slides the sheet away, then drops it; the sheet's own Back would only go from full to half height.
+            scope.launch { sheetState.hide() }.invokeOnCompletion { if (!sheetState.isVisible) onDismiss() }
+        }
         Column(
             modifier = Modifier
                 .verticalScroll(rememberScrollState())

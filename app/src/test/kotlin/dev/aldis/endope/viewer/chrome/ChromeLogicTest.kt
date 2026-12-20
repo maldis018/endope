@@ -34,6 +34,16 @@ class ConnectionQualityTest {
     }
 
     @Test
+    fun `the lost flag turns amber into lost and changes nothing else`() {
+        assertEquals(ConnectionQuality.Lost, connectionQuality(connected(), SessionState.Reconnecting, true))
+        assertEquals(ConnectionQuality.Lost, connectionQuality(connected(), SessionState.Failed("x"), true))
+        assertEquals(ConnectionQuality.Lost, connectionQuality(ScopeNetwork.Lost, SessionState.Streaming, true))
+        assertEquals(ConnectionQuality.Streaming, connectionQuality(connected(), SessionState.Streaming, true))
+        assertEquals(ConnectionQuality.Down, connectionQuality(connected(), SessionState.Idle, true))
+        assertEquals(ConnectionQuality.Down, connectionQuality(ScopeNetwork.Idle, SessionState.Idle, true))
+    }
+
+    @Test
     fun `a stopped session on a connected network is grey`() {
         assertEquals(ConnectionQuality.Down, connectionQuality(connected(), SessionState.Idle))
     }
@@ -61,6 +71,12 @@ class StatusChipTest {
     }
 
     @Test
+    fun `a lost link shows the lost chip with or without a picture`() {
+        assertEquals(StatusChip.Lost, statusChipFor(ConnectionQuality.Lost, hasPicture = true))
+        assertEquals(StatusChip.Lost, statusChipFor(ConnectionQuality.Lost, hasPicture = false))
+    }
+
+    @Test
     fun `without a picture to keep the chip says connecting`() {
         assertEquals(StatusChip.Connecting, statusChipFor(ConnectionQuality.Reconnecting, hasPicture = false))
         assertNull(statusChipFor(ConnectionQuality.Streaming, hasPicture = false))
@@ -72,6 +88,47 @@ class StatusChipTest {
         assertTrue(isPictureDimmed(ConnectionQuality.Reconnecting))
         assertFalse(isPictureDimmed(ConnectionQuality.Streaming))
         assertFalse(isPictureDimmed(ConnectionQuality.Down))
+    }
+
+    @Test
+    fun `a lost link keeps the stale picture dimmed`() {
+        assertTrue(isPictureDimmed(ConnectionQuality.Lost))
+    }
+}
+
+class PictureIsCurrentTest {
+    @Test
+    fun `only a streaming link with a recent picture is current`() {
+        assertTrue(pictureIsCurrent(ConnectionQuality.Streaming, frameStale = false))
+        assertFalse(pictureIsCurrent(ConnectionQuality.Streaming, frameStale = true), "the camera went quiet")
+        assertFalse(pictureIsCurrent(ConnectionQuality.Reconnecting, frameStale = false))
+        assertFalse(pictureIsCurrent(ConnectionQuality.Lost, frameStale = false))
+        assertFalse(pictureIsCurrent(ConnectionQuality.Down, frameStale = false))
+    }
+}
+
+class BatteryWhileLinkedTest {
+    private val reading = battery(50, charging = true)
+
+    @Test
+    fun `the reading shows while streaming`() {
+        assertEquals(reading, batteryWhileLinked(reading, ConnectionQuality.Streaming))
+    }
+
+    @Test
+    fun `the reading is unknown while the link is being won back or lost`() {
+        assertNull(batteryWhileLinked(reading, ConnectionQuality.Reconnecting))
+        assertNull(batteryWhileLinked(reading, ConnectionQuality.Lost))
+    }
+
+    @Test
+    fun `a link that is not running keeps the last reading`() {
+        assertEquals(reading, batteryWhileLinked(reading, ConnectionQuality.Down))
+    }
+
+    @Test
+    fun `no reading stays no reading`() {
+        assertNull(batteryWhileLinked(null, ConnectionQuality.Streaming))
     }
 }
 
@@ -228,5 +285,19 @@ class DebugTextTest {
     @Test
     fun `a frame without an accelerometer reading says none`() {
         assertEquals("none", formatAccel(null))
+    }
+}
+
+class SheetBarIconsTest {
+    @Test
+    fun `the status bar icons stay light in both themes because the viewer behind the sheet is black`() {
+        assertFalse(sheetBarIcons(darkTheme = false).darkStatusBarIcons)
+        assertFalse(sheetBarIcons(darkTheme = true).darkStatusBarIcons)
+    }
+
+    @Test
+    fun `the navigation bar icons contrast with the sheet surface`() {
+        assertTrue(sheetBarIcons(darkTheme = false).darkNavigationBarIcons, "light sheet, dark icons")
+        assertFalse(sheetBarIcons(darkTheme = true).darkNavigationBarIcons, "dark sheet, light icons")
     }
 }

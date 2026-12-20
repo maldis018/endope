@@ -13,12 +13,16 @@ import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.viewer.chrome.ConnectionQuality
+import dev.aldis.endope.viewer.chrome.connectionQuality
+import dev.aldis.endope.viewer.chrome.pictureIsCurrent
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -36,12 +40,27 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** How long the scope's Wi-Fi is kept after the app leaves the screen, so switching apps does not re-ask the user. */
 private val NETWORK_HOLD_AFTER_STOP = 60.seconds
+
+/**
+ * How long the link may be won back without a picture before the viewer says the connection is lost. The app keeps
+ * trying after that; the label only stops promising that it is about to come back.
+ */
+internal val CONNECTION_LOST_AFTER = 30.seconds
+
+/**
+ * How long the newest picture may be without a successor before it counts as stale and the shutter is turned off. The
+ * session itself takes longer to notice a silent camera (it turns to reconnecting only after its own silence timeout),
+ * and until then the viewer would read as live over a frozen picture. The scope sends at least several pictures a
+ * second, so 2 seconds is many missed frames and still short enough that a tap never saves a frozen one.
+ */
+internal val FRAME_STALE_AFTER = 2.seconds
 
 /** How long to wait before starting a session again after it failed for a reason other than a VPN. */
 private val RETRY_AFTER_FAILURE = 3.seconds
@@ -55,6 +74,13 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property framesPerSecond complete frames per second the session received over the last two seconds.
  * @property decodeFailures frames that arrived but did not decode and were skipped.
  * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
+ * @property connectionLost the viewer has been kept up without the link streaming for [CONNECTION_LOST_AFTER]:
+ * the network lost, searched for or rejoined, or the session not yet started, connecting, reconnecting or failed, all
+ * counted as one outage from its first moment. It is not set while the app is off screen or a VPN or missing permission
+ * has the Connect screen up. The app still keeps trying, and streaming again clears it at once.
+ * @property frameStale no new picture has been shown for [FRAME_STALE_AFTER], whatever the session still says. It is
+ * false for the first [FRAME_STALE_AFTER] after the view model starts or a session begins, whether or not a picture
+ * has been shown yet; callers that need a picture check for one separately (the shutter does).
  * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
  * @property battery the scope's last battery status in this session, or null before the first.
  * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
@@ -68,6 +94,8 @@ data class ViewerUiState(
     val framesPerSecond: Double,
     val decodeFailures: Long = 0,
     val vpnBlocked: Boolean = false,
+    val connectionLost: Boolean = false,
+    val frameStale: Boolean = false,
     val keepViewer: Boolean = false,
     val battery: Battery? = null,
     val accel: Accel? = null,
@@ -78,6 +106,15 @@ data class ViewerUiState(
 /** The network state with whether the viewer has been showing: set on Connected, cleared when the request fails. */
 private data class NetworkView(val network: ScopeNetwork, val viewerShown: Boolean)
 
+/** The flags and the battery reading the UI state takes from separate flows. */
+private data class LinkExtras(
+    val vpnBlocked: Boolean,
+    val reconnectDeclined: Boolean,
+    val battery: Battery?,
+    val connectionLost: Boolean,
+    val frameStale: Boolean,
+)
+
 /** What the session has produced so far; [accel] and [jpeg] belong to [frame], so they change together. */
 private data class Picture(
     val frame: ImageBitmap? = null,
@@ -85,6 +122,8 @@ private data class Picture(
     val accel: Accel? = null,
     val framesPerSecond: Double = 0.0,
     val framesDropped: Long = 0,
+    /** How many pictures this run has shown; each new one restarts the staleness wait. */
+    val shown: Long = 0,
 )
 
 /**
@@ -110,6 +149,8 @@ class ViewerViewModel(
     private val scope: CoroutineScope,
     private val networkHold: Duration = NETWORK_HOLD_AFTER_STOP,
     private val retryAfterFailure: Duration = RETRY_AFTER_FAILURE,
+    private val connectionLostAfter: Duration = CONNECTION_LOST_AFTER,
+    private val frameStaleAfter: Duration = FRAME_STALE_AFTER,
 ) : ViewModel(scope) {
     private val foreground = MutableStateFlow(false)
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
@@ -145,6 +186,43 @@ class ViewerViewModel(
         )
     }.stateIn(scope, SharingStarted.Eagerly, NetworkView(connection.state.value, viewerShown = false))
 
+    /**
+     * True once the viewer has been waiting for the link for [connectionLostAfter] without a break. An outage runs from
+     * the first moment the link stops streaming while the viewer is kept, through every state in between (a lost or
+     * searching network, a rejoined network whose session has not started yet, a session that is connecting,
+     * reconnecting or failed), until frames return. Only a real end of the wait clears it: streaming again, the viewer
+     * being left (the network going idle or unavailable), the app leaving the screen, or a VPN or missing permission
+     * taking the viewer's place with the Connect screen. The next outage then starts a fresh wait.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val connectionLost: StateFlow<Boolean> = combine(
+        networkView,
+        sessionState,
+        foreground,
+        vpnBlocked,
+        reconnectDeclined,
+    ) { view, session, foreground, vpn, declined ->
+        foreground && view.viewerShown && !vpn && !declined &&
+            connectionQuality(view.network, session) != ConnectionQuality.Streaming
+    }.distinctUntilChanged().transformLatest { reconnecting ->
+        emit(false)
+        if (reconnecting) {
+            delay(connectionLostAfter)
+            emit(true)
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
+    /**
+     * True when no new picture was shown for [frameStaleAfter]. Every picture shown clears it and restarts the wait, so
+     * it is the frame timing itself, and not the session's slower silence timeout, that says the picture is frozen.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val frameStale: StateFlow<Boolean> = picture.map { it.shown }.distinctUntilChanged().transformLatest {
+        emit(false)
+        delay(frameStaleAfter)
+        emit(true)
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
     private var releaseJob: Job? = null
 
     /** Debug builds set this from the launch intent; see [cameraAddressFor]. Null means the real scope. */
@@ -154,11 +232,18 @@ class ViewerViewModel(
         networkView,
         sessionState,
         picture,
-        combine(vpnBlocked, reconnectDeclined, battery) { vpn, declined, battery -> Triple(vpn, declined, battery) },
+        combine(
+            vpnBlocked,
+            reconnectDeclined,
+            battery,
+            connectionLost,
+            frameStale,
+        ) { vpn, declined, level, lost, stale -> LinkExtras(vpn, declined, level, lost, stale) },
         combine(pictures.failures, failuresBefore, settingsStore.settings) { failures, before, settings ->
             (failures - before) to settings
         },
-    ) { view, session, picture, (vpn, declined, battery), (failures, settings) ->
+    ) { view, session, picture, extras, (failures, settings) ->
+        val (vpn, declined, battery, lost, stale) = extras
         ViewerUiState(
             network = view.network,
             session = session,
@@ -166,6 +251,8 @@ class ViewerViewModel(
             framesPerSecond = picture.framesPerSecond,
             decodeFailures = failures,
             vpnBlocked = vpn,
+            connectionLost = lost,
+            frameStale = stale,
             keepViewer = view.viewerShown && !vpn && !declined,
             battery = battery,
             accel = picture.accel,
@@ -255,6 +342,16 @@ class ViewerViewModel(
      */
     fun latestJpeg(): ByteArray? = picture.value.jpeg
 
+    /**
+     * Whether the picture on screen is current enough to save, read from the state as it is now. The shutter calls this
+     * when it is tapped, so a tap that comes before the screen has been redrawn for a state change still sees the change.
+     */
+    fun isPictureCurrent(): Boolean {
+        val state = uiState.value
+        val quality = connectionQuality(state.network, state.session, state.connectionLost)
+        return pictureIsCurrent(quality, state.frameStale)
+    }
+
     /** The user answered the permission prompt; the connector reports a denial as its own state. */
     fun onPermissionsAnswered() = connection.connect()
 
@@ -286,6 +383,17 @@ class ViewerViewModel(
             delay(networkHold)
             releaseNetwork()
         }
+    }
+
+    /**
+     * The user left the viewer with Back: stop the session and give the scope's network back at once, so the phone
+     * returns to its normal Wi-Fi, and show the Connect screen in its idle state. Nothing starts again by itself: the
+     * network goes to Idle, which ends the viewer and clears the reconnect rule's "viewer was showing" memory, so a
+     * later loss is not asked for. The next Connect tap is a fresh connect. The app stays in front, so there is no
+     * hold timer.
+     */
+    fun leaveViewer() {
+        releaseNetwork()
     }
 
     private fun releaseNetwork() {
@@ -373,7 +481,14 @@ class ViewerViewModel(
                     // The session's frames drop the oldest when this is slow, so a slow decode skips pictures.
                     session.frames.collect { received ->
                         pictures.decode(received)?.let { decoded ->
-                            picture.update { it.copy(frame = decoded, jpeg = received.jpeg, accel = received.accel) }
+                            picture.update {
+                                it.copy(
+                                    frame = decoded,
+                                    jpeg = received.jpeg,
+                                    accel = received.accel,
+                                    shown = it.shown + 1,
+                                )
+                            }
                         }
                     }
                 }

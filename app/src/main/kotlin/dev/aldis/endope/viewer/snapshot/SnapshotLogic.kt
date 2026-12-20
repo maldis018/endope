@@ -11,8 +11,12 @@ import kotlin.math.sin
 
 // The decisions behind snapshots, as plain functions so they run in JVM tests. Android only does the drawing and saving.
 
-/** The shutter works when there is a picture to save and the one before it is not still being saved. */
-internal fun shutterEnabled(hasPicture: Boolean, saving: Boolean): Boolean = hasPicture && !saving
+/**
+ * The shutter works when there is a picture to save, the one before it is not still being saved, and the link is [live]
+ * (streaming), so a stale picture kept up while reconnecting is not saved as if it were current.
+ */
+internal fun shutterEnabled(hasPicture: Boolean, saving: Boolean, live: Boolean): Boolean =
+    hasPicture && !saving && live
 
 /**
  * Whether the flash is due: only for a shot taken while the screen has been on, that is, when [shots] has risen above

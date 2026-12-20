@@ -44,6 +44,8 @@ fun EndopeApp(viewModel: ViewerViewModel, modifier: Modifier = Modifier) {
             modifier,
             onSettingsChange = viewModel::updateSettings,
             latestJpeg = viewModel::latestJpeg,
+            pictureCurrent = viewModel::isPictureCurrent,
+            onLeave = viewModel::leaveViewer,
         )
     }
 }
