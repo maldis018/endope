@@ -103,20 +103,20 @@ class PictureRotationTest {
     }
 
     @Test
-    fun `calibrating makes the current angle upright and returns the offset to store`() {
+    fun `calibrating returns the offset to store and leaves the picture as it is until the setting arrives`() {
         val r = rotation()
         r.onFrame(true, rollingAt(40.0))
+        val before = r.layerRotationDegrees
         val offset = r.calibrate()
         assertEquals(40.0, offset!!, 0.5)
-        assertEquals(0f, r.layerRotationDegrees, 0.5f)
+        assertEquals(before, r.layerRotationDegrees, EPS)
+        r.configure(ViewerSettings(uprightOffsetDegrees = offset))
+        assertEquals(0f, r.layerRotationDegrees, EPS)
     }
 
     @Test
-    fun `calibrating with no reading yet changes nothing and stores nothing`() {
-        val r = rotation(ViewerSettings(uprightOffsetDegrees = 25.0))
-        assertNull(r.calibrate())
-        r.onFrame(true, rollingAt(25.0))
-        assertEquals(0f, r.layerRotationDegrees, 0.5f)
+    fun `calibrating with no reading yet stores nothing`() {
+        assertNull(rotation(ViewerSettings(uprightOffsetDegrees = 25.0)).calibrate())
     }
 
     @Test

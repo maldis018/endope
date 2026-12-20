@@ -14,6 +14,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,17 +34,21 @@ import dev.aldis.endope.R
 import dev.aldis.endope.protocol.Accel
 import dev.aldis.endope.settings.ViewerSettings
 
-/** How opaque the last picture is while the session reconnects. */
+/** How opaque the picture is while it is stale (the network is lost or the session is reconnecting). */
 private const val DIMMED_ALPHA = 0.4f
 
 /**
  * The scope's picture, kept upright by the roll filter, with pinch zoom, pan, double-tap reset and long-press
  * calibration. Fills the space it is given; the picture sits in the middle on whatever is behind it.
  *
+ * Zoom and pan survive turning the tablet (the activity is recreated) but not the picture leaving composition, which
+ * is what a new session does. The picture turns only by the offset in [settings]: a long press asks for a new offset
+ * through [onCalibrated] and the picture changes once the caller has stored it.
+ *
  * @param frame the newest picture, or null for nothing to draw yet
  * @param accel the accelerometer sample the shown [frame] carried, or null if it carried none
- * @param dimmed the session is reconnecting: the last picture stays up, dimmed
- * @param onCalibrated the user long-pressed to calibrate "this way up"; called with the new offset to store
+ * @param dimmed the picture is stale (the network is lost or the session is reconnecting): it stays up, dimmed
+ * @param onCalibrated the user long-pressed to calibrate "this way up"; called with the offset to store
  */
 @Composable
 fun ScopePicture(
@@ -55,7 +61,7 @@ fun ScopePicture(
 ) {
     val rotation = remember { PictureRotation() }
     var layerRotation by remember { mutableFloatStateOf(0f) }
-    var transform by remember { mutableStateOf(PictureTransform()) }
+    var transform by rememberSaveable(stateSaver = PictureTransformSaver) { mutableStateOf(PictureTransform()) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     val currentOnCalibrated by rememberUpdatedState(onCalibrated)
     val haptics = LocalHapticFeedback.current
@@ -96,7 +102,6 @@ fun ScopePicture(
                     onLongPress = {
                         rotation.calibrate()?.let { offset ->
                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            layerRotation = rotation.layerRotationDegrees
                             currentOnCalibrated(offset)
                         }
                     },
@@ -107,7 +112,7 @@ fun ScopePicture(
         if (frame != null) {
             val size = pictureSize(frame.width, frame.height, viewSize.width, viewSize.height, settings.circularMask)
             if (size.width > 0f) {
-                // The view may have changed size (the tablet turned) since the last gesture, so clamp on use.
+                // The view may have changed size (the tablet turned) since the transform was set, so clamp on use.
                 val shown = transform.clampedTo(viewSize.width.toFloat(), viewSize.height.toFloat())
                 Image(
                     bitmap = frame,
@@ -131,3 +136,9 @@ fun ScopePicture(
         }
     }
 }
+
+/** Keeps zoom and pan across the activity being recreated, which turning the tablet does. */
+private val PictureTransformSaver = listSaver<PictureTransform, Float>(
+    save = { listOf(it.zoom, it.panX, it.panY) },
+    restore = { PictureTransform(it[0], it[1], it[2]) },
+)
