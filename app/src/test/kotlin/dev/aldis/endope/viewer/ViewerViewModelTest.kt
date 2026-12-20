@@ -63,6 +63,9 @@ private class FakeConnection : ScopeConnection {
     var releases = 0
     var probes = 0
 
+    /** Like the real connector, which reports Idle as soon as it is released. */
+    var releaseGoesIdle = false
+
     override fun missingPermissions() = permissions
 
     override fun connect() {
@@ -71,6 +74,7 @@ private class FakeConnection : ScopeConnection {
 
     override fun release() {
         releases++
+        if (releaseGoesIdle) state.value = ScopeNetwork.Idle
     }
 
     override suspend fun useCurrentWifiIfScope(address: CameraAddress): Boolean {
@@ -1162,5 +1166,86 @@ class ViewerViewModelTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    private fun ViewerUiState.screen() = screenFor(network, vpnBlocked, keepViewer)
+
+    @Test
+    fun `leaving the viewer stops the session, releases the network and shows the idle Connect screen`() = runTest {
+        connection.releaseGoesIdle = true
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+
+        vm.leaveViewer()
+        runCurrent()
+
+        assertEquals(1, connection.releases)
+        assertEquals(1, sessions.created[0].stops)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a network lost after leaving does not bring the viewer back or ask for the network`() = runTest {
+        connection.releaseGoesIdle = true
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.leaveViewer()
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        advanceTimeBy(120.seconds)
+
+        assertEquals(0, connection.connects, "no reconnect after the user left")
+        assertEquals(1, sessions.created.size, "no new session either")
+        assertFalse(vm.uiState.value.keepViewer)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `after leaving, Connect starts a fresh session with no picture or battery from the last one`() = runTest {
+        connection.releaseGoesIdle = true
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        sessions.created[0].battery.value = Battery(40, charging = false, sensorOk = true)
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        assertTrue(vm.uiState.value.frame != null)
+        vm.leaveViewer()
+        runCurrent()
+
+        connection.scopeOnCurrentWifi = true
+        vm.onConnectTapped()
+        runCurrent()
+
+        assertEquals(2, sessions.created.size)
+        assertEquals(1, sessions.created[1].starts)
+        assertNull(vm.uiState.value.frame)
+        assertNull(vm.uiState.value.battery)
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `leaving the mock camera's viewer drops its network too`() = runTest {
+        connection.releaseGoesIdle = true
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = FakeNetwork(7)
+        vm.onStart()
+        vm.onConnectTapped()
+        runCurrent()
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+
+        vm.leaveViewer()
+        runCurrent()
+
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+        assertEquals(1, sessions.created[0].stops)
     }
 }
