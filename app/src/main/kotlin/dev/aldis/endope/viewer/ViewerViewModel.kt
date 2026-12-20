@@ -78,9 +78,10 @@ data class ViewerUiState(
 /** The network state with whether the viewer has been showing: set on Connected, cleared when the request fails. */
 private data class NetworkView(val network: ScopeNetwork, val viewerShown: Boolean)
 
-/** What the session has produced so far; [accel] belongs to [frame], so they change together. */
+/** What the session has produced so far; [accel] and [jpeg] belong to [frame], so they change together. */
 private data class Picture(
     val frame: ImageBitmap? = null,
+    val jpeg: ByteArray? = null,
     val accel: Accel? = null,
     val framesPerSecond: Double = 0.0,
     val framesDropped: Long = 0,
@@ -247,6 +248,12 @@ class ViewerViewModel(
         }
     }
 
+    /**
+     * The JPEG bytes of the picture now shown, as received from the scope, or null while there is none (before the first
+     * frame of a session). A frame that did not decode is not kept, so this always matches [ViewerUiState.frame].
+     */
+    fun latestJpeg(): ByteArray? = picture.value.jpeg
+
     /** The user answered the permission prompt; the connector reports a denial as its own state. */
     fun onPermissionsAnswered() = connection.connect()
 
@@ -365,7 +372,7 @@ class ViewerViewModel(
                     // The session's frames drop the oldest when this is slow, so a slow decode skips pictures.
                     session.frames.collect { received ->
                         pictures.decode(received)?.let { decoded ->
-                            picture.update { it.copy(frame = decoded, accel = received.accel) }
+                            picture.update { it.copy(frame = decoded, jpeg = received.jpeg, accel = received.accel) }
                         }
                     }
                 }

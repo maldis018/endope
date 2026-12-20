@@ -55,8 +55,7 @@
     <string name="settings_version_unknown">unknown</string>
     <string name="snapshot_shutter">Take a picture</string>
     <string name="snapshot_thumbnail">Open the last saved picture</string>
-    <string name="snapshot_auto_rotate_on">Auto-rotate on</string>
-    <string name="snapshot_auto_rotate_off">Auto-rotate off</string>
+    <string name="snapshot_auto_rotate">Auto-rotate</string>
     <string name="snapshot_failed">Could not save the picture</string>
     <string name="snapshot_no_viewer">No app can open the picture</string>
 </resources>
