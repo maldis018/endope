@@ -23,6 +23,8 @@
     <string name="connect_status_vpn">A VPN is in the way</string>
     <string name="connect_detail_vpn">Turn off the VPN, or exclude Endope from it, then try again.</string>
     <string name="viewer_picture_description">Live picture from the scope</string>
+    <string name="viewer_action_calibrate">Calibrate this way up</string>
+    <string name="viewer_action_reset_zoom">Reset zoom</string>
     <string name="viewer_readout">%1$s  %2$s fps</string>
     <string name="viewer_state_connecting">Connecting</string>
     <string name="viewer_state_live">Live</string>

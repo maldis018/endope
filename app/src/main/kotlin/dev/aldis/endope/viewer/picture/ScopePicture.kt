@@ -29,6 +29,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntSize
 import dev.aldis.endope.R
 import dev.aldis.endope.protocol.Accel
@@ -85,9 +88,33 @@ fun ScopePicture(
     val alpha by animateFloatAsState(if (dimmed) DIMMED_ALPHA else 1f, label = "pictureAlpha")
     val density = LocalDensity.current
 
+    // The long press and the TalkBack action both calibrate; the double tap and the other action both reset the zoom.
+    val calibrate = {
+        rotation.calibrate()?.let { offset ->
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            currentOnCalibrated(offset)
+        }
+    }
+    val resetZoom = { transform = PictureTransform() }
+    val calibrateLabel = stringResource(R.string.viewer_action_calibrate)
+    val resetZoomLabel = stringResource(R.string.viewer_action_reset_zoom)
+
     Box(
         modifier = modifier
             .clipToBounds()
+            // The gestures cannot be done with TalkBack's, so the picture offers them as actions.
+            .semantics(mergeDescendants = true) {
+                customActions = listOf(
+                    CustomAccessibilityAction(calibrateLabel) {
+                        calibrate()
+                        true
+                    },
+                    CustomAccessibilityAction(resetZoomLabel) {
+                        resetZoom()
+                        true
+                    },
+                )
+            }
             .onSizeChanged { viewSize = it }
             .pointerInput(viewSize) {
                 detectTransformGestures { centroid, pan, zoom, _ ->
@@ -104,13 +131,8 @@ fun ScopePicture(
             }
             .pointerInput(Unit) {
                 detectTapGestures(
-                    onDoubleTap = { transform = PictureTransform() },
-                    onLongPress = {
-                        rotation.calibrate()?.let { offset ->
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            currentOnCalibrated(offset)
-                        }
-                    },
+                    onDoubleTap = { resetZoom() },
+                    onLongPress = { calibrate() },
                 )
             },
         contentAlignment = Alignment.Center,
