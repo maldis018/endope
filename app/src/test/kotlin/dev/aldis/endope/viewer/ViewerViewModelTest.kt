@@ -5,6 +5,9 @@ import android.net.Network
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.ImageBitmapConfig
 import androidx.compose.ui.graphics.colorspace.ColorSpaces
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import dev.aldis.endope.protocol.CameraAddress
 import dev.aldis.endope.protocol.Frame
 import dev.aldis.endope.protocol.ScopeSession
@@ -133,10 +136,13 @@ private class FakePictures : PictureSource {
     override val failures = MutableStateFlow(0L)
     val decoded = FakeImage()
 
-    override suspend fun decode(frame: Frame): ImageBitmap? = decoded
+    /** Frames with this id do not decode. */
+    var undecodableFrameId = -1
+
+    override suspend fun decode(frame: Frame): ImageBitmap? = if (frame.frameId == undecodableFrameId) null else decoded
 }
 
-private fun frame() = Frame(ByteArray(0), null, 0, 0L)
+private fun frame(id: Int = 0) = Frame(ByteArray(0), null, id, 0L)
 
 private val SCOPE_WIFI = ScopeNetwork.Connected(NET, "Suear-1234")
 
@@ -471,6 +477,31 @@ class ViewerViewModelTest {
     }
 
     @Test
+    fun `a loss that was never preceded by a viewer is not asked for`() = runTest {
+        val vm = viewModel()
+        connection.state.value = ScopeNetwork.Lost
+        vm.onStart()
+        runCurrent()
+
+        assertEquals(0, connection.connects)
+        assertFalse(vm.uiState.value.keepViewer)
+    }
+
+    @Test
+    fun `releasing the network ends the viewer`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        assertTrue(vm.uiState.value.keepViewer)
+
+        connection.state.value = ScopeNetwork.Idle
+        runCurrent()
+
+        assertFalse(vm.uiState.value.keepViewer)
+    }
+
+    @Test
     fun `a failed request ends the viewer so the Connect screen shows the reason`() = runTest {
         val vm = viewModel()
         connection.state.value = SCOPE_WIFI
@@ -595,6 +626,154 @@ class ViewerViewModelTest {
         assertEquals(connection.permissions, first.await())
         assertEquals(emptyList(), second.await())
         assertEquals(1, connection.probes)
+    }
+
+    @Test
+    fun `a frame that does not decode leaves the previous picture up`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        assertSame(pictures.decoded, vm.uiState.value.frame)
+
+        pictures.undecodableFrameId = 2
+        sessions.created[0].frames.emit(frame(2))
+        runCurrent()
+
+        assertSame(pictures.decoded, vm.uiState.value.frame)
+    }
+
+    @Test
+    fun `after the app declined to ask for a lost network a later loss is asked for again once permitted`() = runTest {
+        val vm = viewModel()
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertFalse(vm.uiState.value.keepViewer)
+
+        connection.permissions = emptyList()
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertTrue(vm.uiState.value.keepViewer)
+        assertEquals(1, connection.connects)
+    }
+
+    @Test
+    fun `opening the app probes after a failed request and not while a request or a loss is pending`() = runTest {
+        val vm = viewModel()
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound)
+        runCurrent()
+        vm.onStart()
+        runCurrent()
+        assertEquals(1, connection.probes)
+
+        listOf(ScopeNetwork.Lost, ScopeNetwork.Searching).forEach {
+            connection.state.value = it
+            runCurrent()
+            vm.onStop(changingConfigurations = false)
+            vm.onStart()
+            runCurrent()
+        }
+        assertEquals(1, connection.probes, "no probe while Lost or Searching")
+    }
+
+    @Test
+    fun `a VPN message does not outlive the network it was about`() = runTest {
+        val vm = viewModel()
+        connection.vpnBlocking = true
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        assertTrue(vm.uiState.value.vpnBlocked)
+
+        connection.vpnBlocking = false
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+
+        assertFalse(vm.uiState.value.vpnBlocked)
+        assertEquals(1, sessions.created.size)
+    }
+
+    @Test
+    fun `clearing the view model releases the scope's network`() {
+        val store = ViewModelStore()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val vm = ViewerViewModel(
+            connection = connection,
+            sessions = sessions,
+            pictures = pictures,
+            activeNetwork = { null },
+            log = { _, _ -> },
+            scope = scope,
+        )
+        val provider = ViewModelProvider(
+            store,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T = vm as T
+            },
+        )
+        provider[ViewerViewModel::class.java]
+        assertEquals(0, connection.releases)
+
+        store.clear()
+
+        assertEquals(1, connection.releases)
+        scope.cancel()
+    }
+
+    @Test
+    fun `stopping twice releases the network once, a minute after the last stop`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.onStop(changingConfigurations = false)
+        advanceTimeBy(30.seconds)
+        vm.onStop(changingConfigurations = false)
+
+        advanceTimeBy(100.seconds)
+
+        assertEquals(1, connection.releases)
+    }
+
+    @Test
+    fun `releasing the network after a minute also drops the mock camera network`() = runTest {
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = FakeNetwork(7)
+        vm.onConnectTapped()
+        runCurrent()
+        assertTrue(vm.uiState.value.network is ScopeNetwork.Connected)
+
+        vm.onStart()
+        vm.onStop(changingConfigurations = false)
+        advanceTimeBy(61.seconds)
+
+        assertEquals(ScopeNetwork.Idle, vm.uiState.value.network)
+    }
+
+    @Test
+    fun `the mock camera network wins over the connector's state`() = runTest {
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = FakeNetwork(7)
+        connection.state.value = ScopeNetwork.Lost
+
+        vm.onConnectTapped()
+        runCurrent()
+
+        assertTrue(vm.uiState.value.network is ScopeNetwork.Connected)
     }
 
     @Test

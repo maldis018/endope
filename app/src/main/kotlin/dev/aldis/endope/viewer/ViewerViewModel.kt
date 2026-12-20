@@ -20,7 +20,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -132,7 +131,7 @@ class ViewerViewModel(
         sessionState,
         picture,
         combine(vpnBlocked, reconnectDeclined) { vpn, declined -> vpn to declined },
-        combine(pictures.failures, failuresBefore) { failures, before -> (failures - before).coerceAtLeast(0) },
+        combine(pictures.failures, failuresBefore) { failures, before -> failures - before },
     ) { view, session, picture, (vpn, declined), failures ->
         ViewerUiState(
             network = view.network,
@@ -261,7 +260,6 @@ class ViewerViewModel(
 
     /** Starts the session over on the network that is already up, for Try again. */
     private fun retry() {
-        vpnBlocked.value = false
         attempt.update { it + 1 }
     }
 
@@ -289,7 +287,7 @@ class ViewerViewModel(
         }
         coroutineScope {
             // The session's own scope: an unexpected error in its run job becomes SessionState.Failed instead of
-            // failing this coroutine and the app with it.
+            // failing this coroutine and the app with it. It is a child of this scope, so cancelling this ends it.
             val context = currentCoroutineContext()
             val sessionScope = CoroutineScope(
                 context + SupervisorJob(context[Job]) +
@@ -326,7 +324,6 @@ class ViewerViewModel(
             } finally {
                 withContext(NonCancellable) {
                     session.stop()
-                    sessionScope.cancel()
                     sessionState.value = SessionState.Idle
                     picture.update { it.copy(framesPerSecond = 0.0) }
                 }
