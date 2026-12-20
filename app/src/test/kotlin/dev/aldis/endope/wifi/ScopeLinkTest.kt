@@ -361,4 +361,29 @@ class ScopeLinkTest {
 
         assertEquals(LinkState.Lost, link.state)
     }
+
+    @Test
+    fun `Wi-Fi turned off while searching ends the request with WifiOff, and connect starts over`() {
+        link.connect()
+        platform.wifiEnabled = false
+        events().onWifiDisabled()
+
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), link.state)
+        assertTrue(platform.live.isEmpty())
+
+        platform.wifiEnabled = true
+        link.connect()
+        assertEquals(LinkState.Searching, link.state)
+        assertEquals(1, platform.live.size)
+    }
+
+    @Test
+    fun `Wi-Fi turned off after connecting leaves the state to onLost`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        events().onWifiDisabled()
+
+        assertEquals(LinkState.Connected(Net(1), null), link.state)
+        assertEquals(1, platform.live.size)
+    }
 }

@@ -30,6 +30,9 @@ internal interface LinkEvents<N> {
     fun onLost(network: N)
 
     fun onUnavailable()
+
+    /** Wi-Fi was turned off. Only [WifiPlatform.requestScope] reports it; a held network reports [onLost] instead. */
+    fun onWifiDisabled()
 }
 
 /** What [ScopeLink] needs from Android. [WifiConnector] implements it over ConnectivityManager and WifiManager. */
@@ -43,7 +46,8 @@ internal interface WifiPlatform<N> {
 
     /**
      * Requests the scope's network with a `WifiNetworkSpecifier` and keeps the request registered until the returned
-     * registration is cancelled. May deliver [events] before returning.
+     * registration is cancelled. Also watches the Wi-Fi state while registered, since a request may never end while
+     * Wi-Fi is off. May deliver [events] before returning.
      *
      * @throws SecurityException when a permission the request needs is missing.
      */
@@ -181,6 +185,14 @@ internal class ScopeLink<N : Any>(
         override fun onLost(network: N) = whenLive {
             val current = state
             if (current is LinkState.Connected && current.network == network) state = LinkState.Lost
+        }
+
+        override fun onWifiDisabled() = whenLive {
+            // Android may leave the request hanging with Wi-Fi off; end it so connect() can start over.
+            if (state == LinkState.Searching) {
+                cancelAttempt()
+                state = LinkState.Unavailable(ScopeNetwork.Reason.WifiOff)
+            }
         }
 
         override fun onUnavailable() = whenLive {
