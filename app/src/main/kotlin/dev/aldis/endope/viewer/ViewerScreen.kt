@@ -23,8 +23,11 @@ import dev.aldis.endope.viewer.picture.ScopePicture
 import dev.aldis.endope.viewer.picture.isPictureDimmed
 
 /**
- * The bare viewer: the newest picture centered and scaled to fit on black, and a small readout of the session state
- * and frame rate. No controls yet.
+ * The viewer: the newest picture on black, kept upright by the roll filter (see [ScopePicture]) with pinch zoom, pan,
+ * double-tap reset and long-press calibration, and a small readout of the session state and frame rate.
+ *
+ * @param onSettingsChange applies a change to the stored viewer settings; a long-press calibration uses it to store
+ * the new upright offset
  */
 @Composable
 fun ViewerScreen(

@@ -21,7 +21,9 @@ internal class PictureRotation {
 
     /**
      * A frame was drawn, or the picture was cleared when [frameShown] is false (a new session, so the old reading is
-     * stale and the next sample should set the angle afresh). A frame that carried no accelerometer sample leaves the
+     * stale and the next sample should set the angle afresh). The viewer only composes the picture while it has a
+     * frame, so there a new session starts with a new [PictureRotation] and the clear is never seen; the reset covers
+     * a caller that keeps the picture composed across the clear. A frame that carried no accelerometer sample leaves the
      * angle as it was.
      */
     fun onFrame(frameShown: Boolean, accel: Accel?) {
@@ -41,14 +43,12 @@ internal class PictureRotation {
         get() = if (autoRotate) normalizeDegrees(-filter.correctionDegrees).toFloat() else 0f
 
     /**
-     * Treats the current orientation as upright and returns the new offset to store, or null when there is no usable
-     * reading yet (nothing was calibrated).
+     * The offset that would make the current orientation upright, or null when there is no usable reading yet
+     * (nothing to calibrate). This does not change the angle: the offset is stored in the settings, and
+     * [configure] applies it when the store reports it, so a save that fails leaves the picture as it was instead of
+     * showing a calibration that is later undone.
      */
-    fun calibrate(): Double? {
-        if (filter.rollDegrees == null) return null
-        filter.calibrate()
-        return filter.offsetDegrees
-    }
+    fun calibrate(): Double? = filter.rollDegrees
 }
 
 /** [degrees] turned by whole turns into the range -180 up to 180. */

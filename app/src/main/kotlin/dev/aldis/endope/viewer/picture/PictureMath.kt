@@ -40,6 +40,10 @@ internal data class PictureTransform(val zoom: Float = MIN_ZOOM, val panX: Float
      * The same transform with the zoom kept between [MIN_ZOOM] and [MAX_ZOOM] and the pan kept so the circle around
      * the picture, which is the shorter side of the view across when unzoomed, never leaves the view: a side the
      * zoomed circle does not fill the view on cannot be panned at all.
+     *
+     * The bound is the circle, not the picture's own outline, on purpose: it does not move as the picture turns, so
+     * the picture is never pulled under the finger by the twisting probe. The cost is that an unmasked picture, whose
+     * corners are inside the circle, can be panned until some of the view shows black.
      */
     fun clampedTo(viewWidth: Float, viewHeight: Float): PictureTransform {
         val clampedZoom = zoom.coerceIn(MIN_ZOOM, MAX_ZOOM)
