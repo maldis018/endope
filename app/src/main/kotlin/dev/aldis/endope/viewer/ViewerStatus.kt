@@ -14,6 +14,7 @@ enum class ConnectMessage(val busy: Boolean = false) {
     WifiOff,
     PermissionDenied,
     Lost,
+    VpnBlocking,
 }
 
 /** Which screen to show for a network state. */
@@ -23,32 +24,60 @@ sealed interface ScreenChoice {
     data object Viewer : ScreenChoice
 }
 
-/** The viewer replaces the Connect screen once the scope's network is up; every other state shows a message. */
-fun screenFor(network: ScopeNetwork): ScreenChoice = when (network) {
-    is ScopeNetwork.Connected -> ScreenChoice.Viewer
-    ScopeNetwork.Idle -> ScreenChoice.Connect(ConnectMessage.Idle)
-    ScopeNetwork.Searching -> ScreenChoice.Connect(ConnectMessage.Searching)
-    ScopeNetwork.Lost -> ScreenChoice.Connect(ConnectMessage.Lost)
-    is ScopeNetwork.Unavailable -> ScreenChoice.Connect(
-        when (network.reason) {
-            ScopeNetwork.Reason.PermissionDenied -> ConnectMessage.PermissionDenied
-            ScopeNetwork.Reason.NotFound -> ConnectMessage.NotFound
-            ScopeNetwork.Reason.Declined -> ConnectMessage.Declined
-            ScopeNetwork.Reason.WifiOff -> ConnectMessage.WifiOff
-        },
-    )
-}
+/**
+ * The viewer replaces the Connect screen once the scope's network is up; every other state shows a message.
+ *
+ * A VPN that blocks the sockets ([vpnBlocked]) keeps the Connect screen up even on a connected network. While the
+ * viewer is up ([keepViewer]) a search or a lost network keeps it in front, since the app is reconnecting by itself.
+ */
+fun screenFor(network: ScopeNetwork, vpnBlocked: Boolean = false, keepViewer: Boolean = false): ScreenChoice =
+    when (network) {
+        is ScopeNetwork.Connected ->
+            if (vpnBlocked) ScreenChoice.Connect(ConnectMessage.VpnBlocking) else ScreenChoice.Viewer
+        ScopeNetwork.Idle -> ScreenChoice.Connect(ConnectMessage.Idle)
+        ScopeNetwork.Searching ->
+            if (keepViewer) ScreenChoice.Viewer else ScreenChoice.Connect(ConnectMessage.Searching)
+        ScopeNetwork.Lost -> if (keepViewer) ScreenChoice.Viewer else ScreenChoice.Connect(ConnectMessage.Lost)
+        is ScopeNetwork.Unavailable -> ScreenChoice.Connect(
+            when (network.reason) {
+                ScopeNetwork.Reason.PermissionDenied -> ConnectMessage.PermissionDenied
+                ScopeNetwork.Reason.NotFound -> ConnectMessage.NotFound
+                ScopeNetwork.Reason.Declined -> ConnectMessage.Declined
+                ScopeNetwork.Reason.WifiOff -> ConnectMessage.WifiOff
+            },
+        )
+    }
 
 /** The short state word in the viewer's readout. */
-enum class ReadoutLabel { Connecting, Live, Reconnecting, Stopped, Failed }
+enum class ReadoutLabel { Connecting, Live, Reconnecting, Stopped, Failed, CannotDecode }
 
-fun readoutLabel(session: SessionState): ReadoutLabel = when (session) {
-    SessionState.Idle -> ReadoutLabel.Stopped
-    SessionState.Connecting -> ReadoutLabel.Connecting
-    SessionState.Streaming -> ReadoutLabel.Live
-    SessionState.Reconnecting -> ReadoutLabel.Reconnecting
-    is SessionState.Failed -> ReadoutLabel.Failed
+/**
+ * The state word for the readout. Without a network the viewer is waiting for it to come back. Frames that arrive but
+ * never decode would otherwise read as a healthy stream over a black screen, so they get their own word.
+ */
+fun readoutLabel(
+    network: ScopeNetwork,
+    session: SessionState,
+    hasPicture: Boolean,
+    decodeFailures: Long,
+): ReadoutLabel = when {
+    network !is ScopeNetwork.Connected -> ReadoutLabel.Reconnecting
+    session == SessionState.Streaming && !hasPicture && decodeFailures > 0 -> ReadoutLabel.CannotDecode
+    else -> when (session) {
+        SessionState.Idle -> ReadoutLabel.Stopped
+        SessionState.Connecting -> ReadoutLabel.Connecting
+        SessionState.Streaming -> ReadoutLabel.Live
+        SessionState.Reconnecting -> ReadoutLabel.Reconnecting
+        is SessionState.Failed -> ReadoutLabel.Failed
+    }
 }
+
+/**
+ * Whether a failed session was refused by the system when binding its sockets to the Wi-Fi network (EPERM), which is
+ * what a VPN without split tunneling for this app does. Retrying never helps, so this is told apart from other
+ * failures. The reason text is the session's `network unavailable: <message>`.
+ */
+fun isVpnBlockFailure(reason: String): Boolean = "EPERM" in reason || "Operation not permitted" in reason
 
 /** The frame rate for the readout, one decimal. Anything that is not a positive number reads as zero. */
 fun formatFps(framesPerSecond: Double): String =
