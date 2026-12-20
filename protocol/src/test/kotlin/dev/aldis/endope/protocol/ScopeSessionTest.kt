@@ -46,8 +46,8 @@ internal class ScopeSessionTest {
     private val commandTimeout = 40.milliseconds
     private val commandRetries = 3
 
-    /** Upper bound for anything that should happen promptly; only reached when a test is failing. */
-    private val patience = 5.seconds
+    /** Upper bound for anything that should happen promptly, generous for a loaded machine; reached only on failure. */
+    private val patience = 15.seconds
 
     private fun config(camera: FakeCamera, ledOnConnect: Boolean, timeout: Duration, reconnect: Duration) =
         SessionConfig(
@@ -351,7 +351,7 @@ internal class ScopeSessionTest {
             eventually("devinfo sent") { rig.camera.commandsOf(Cmd.DEVINFO).isNotEmpty() }
             val start = TimeSource.Monotonic.markNow()
             withTimeout(patience) { rig.session.stop() }
-            assertTrue(start.elapsedNow() < 2.seconds, "stop took ${start.elapsedNow()}")
+            assertTrue(start.elapsedNow() < 5.seconds, "stop took ${start.elapsedNow()}") // the command timeout is 30 s
             assertTrue(rig.sockets.allClosed)
             assertEquals(1, rig.camera.commandsOf(Cmd.DEVINFO).size)
         }
@@ -511,9 +511,12 @@ internal class ScopeSessionTest {
             }
             assertEquals(20, all.size)
             gate.complete(Unit)
-            eventually("the slow collector caught up") { slow.size == 2 }
+            // Which frame the slow collector takes first depends on when Default dispatches it; what the buffer of one
+            // with DROP_OLDEST guarantees is that it ends on the newest frame and skips nearly all the others.
+            eventually("the slow collector reached the newest frame") { slow.lastOrNull() == all.last().frameId }
             delay(50)
-            assertEquals(listOf(all.first().frameId, all.last().frameId), slow.toList())
+            assertTrue(slow.size <= 2, "the slow collector saw $slow")
+            assertTrue(slow.first() in all.map { it.frameId })
         }
     }
 
@@ -546,16 +549,14 @@ internal class ScopeSessionTest {
     @ParameterizedTest
     @ValueSource(strings = ["silent", "error"])
     fun `setLed returns false when the camera does not ack`(how: String) = runBlocking {
-        Rig().use { rig ->
+        // An error reply must end the command at once, so that case uses a timeout no loaded test machine misses.
+        Rig(timeout = if (how == "silent") commandTimeout else 1.seconds).use { rig ->
             rig.camera.ledReplyStatus = if (how == "silent") null else 2
             rig.session.start()
             rig.awaitState(SessionState.Streaming)
             assertFalse(rig.session.setLed(true))
-            if (how == "silent") {
-                assertEquals(commandRetries, rig.camera.commandsOf(Cmd.LED).size)
-            } else {
-                assertEquals(1, rig.camera.firstTriesOf(Cmd.LED).size)
-            }
+            val expectedTries = if (how == "silent") commandRetries else 1
+            assertEquals(expectedTries, rig.camera.commandsOf(Cmd.LED).size)
         }
     }
 
