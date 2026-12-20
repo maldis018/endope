@@ -14,14 +14,15 @@ enum class ConnectionQuality { Streaming, Reconnecting, Down }
 
 /**
  * The link quality from the network and the session. Streaming needs both up. A search or a lost network, and a session
- * that is connecting or reconnecting, are amber because the app is winning the link back by itself. Nothing running, or a
- * failed session, is grey.
+ * that is connecting, reconnecting or failed, are amber because the app is winning the link back by itself: the view model
+ * starts a failed session again after a pause, and a failure that retrying cannot fix (a VPN) leaves the viewer for the
+ * Connect screen. Nothing running is grey.
  */
 fun connectionQuality(network: ScopeNetwork, session: SessionState): ConnectionQuality = when (network) {
     is ScopeNetwork.Connected -> when (session) {
         SessionState.Streaming -> ConnectionQuality.Streaming
-        SessionState.Connecting, SessionState.Reconnecting -> ConnectionQuality.Reconnecting
-        SessionState.Idle, is SessionState.Failed -> ConnectionQuality.Down
+        SessionState.Connecting, SessionState.Reconnecting, is SessionState.Failed -> ConnectionQuality.Reconnecting
+        SessionState.Idle -> ConnectionQuality.Down
     }
     ScopeNetwork.Searching, ScopeNetwork.Lost -> ConnectionQuality.Reconnecting
     ScopeNetwork.Idle, is ScopeNetwork.Unavailable -> ConnectionQuality.Down

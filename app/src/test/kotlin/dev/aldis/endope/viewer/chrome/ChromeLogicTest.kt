@@ -29,9 +29,13 @@ class ConnectionQualityTest {
     }
 
     @Test
-    fun `a stopped or failed session on a connected network is grey`() {
+    fun `a failed session on a connected network is amber because the view model retries it`() {
+        assertEquals(ConnectionQuality.Reconnecting, connectionQuality(connected(), SessionState.Failed("boom")))
+    }
+
+    @Test
+    fun `a stopped session on a connected network is grey`() {
         assertEquals(ConnectionQuality.Down, connectionQuality(connected(), SessionState.Idle))
-        assertEquals(ConnectionQuality.Down, connectionQuality(connected(), SessionState.Failed("boom")))
     }
 
     @Test

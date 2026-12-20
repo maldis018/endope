@@ -131,10 +131,13 @@ fun ViewerScreen(
     }
 }
 
-/** Shows the low-battery snackbar when [lowBatteryStep] says so; its armed flag lives as long as the viewer does. */
+/**
+ * Shows the low-battery snackbar when [lowBatteryStep] says so. The armed flag is saved, so turning the phone, which
+ * rebuilds the screen but keeps the session and its battery reading, does not show the snackbar again.
+ */
 @Composable
 private fun LowBatterySnackbar(battery: Battery?, host: SnackbarHostState) {
-    var armed by remember { mutableStateOf(true) }
+    var armed by rememberSaveable { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
     val message = stringResource(R.string.viewer_low_battery, battery?.percent ?: 0)
     LaunchedEffect(battery) {
