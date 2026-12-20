@@ -54,7 +54,7 @@ Two Gradle modules:
 ### `:protocol`
 
 - `Packets.kt`: command header encode/decode (magic `EE FF EE FF`, seq, cmd, status, length), command builders (devinfo 0x01, LED 0x0a, open video 0x04), status payload decode (battery, charging, sensor ok), accelerometer word decode. Ported from `suear_snap.c` and `decode_accel` in `live_view.py`.
-- `FrameAssembler`: collects type-1 fragments into JPEG byte arrays. Keyed by frame id, with the fragment index if Phase 0 confirms byte 4 is one (it was `00` on a non-last fragment, so it may be an index rather than a count). Drops incomplete frames, never stitches across frames (fixes the "14/13 fragments" bug noted in protocol.md). Emits `Frame(jpeg, accel, frameId, receivedAt)`.
+- `FrameAssembler`: collects type-1 fragments into JPEG byte arrays. Keyed by frame id, with fragment order and completeness taken from packet-sequence contiguity plus the last flag and an `FF D8` start. Phase 0 found byte 4 is a count on the last fragment only, not an index, so a byte 4 mismatch is counted, not treated as a drop (see protocol.md "Phase 0 results"). Drops incomplete frames, never stitches across frames. The fragment count per frame varies with the picture (11 to 31 seen), so it is never hard-coded. Emits `Frame(jpeg, accel, frameId, receivedAt)`.
 - `RollFilter`: port of the Python filter. Unit-vector smoothing (0.35), holds the angle when `|(y, z)|` is under 20, offset and direction, calibrate.
 - `ScopeSession`: the state machine and sockets (below). Takes a socket factory so the app can bind sockets to the Wi-Fi network and tests can use loopback.
 - `CameraAddress`: defaults to `192.168.1.1`, overridable in debug builds for the mock camera.
@@ -130,7 +130,7 @@ Each phase ends with something runnable and a check that proves it.
 
 Using the existing C client on the phone:
 
-1. Fragment index: log byte 4 for every fragment of several frames. If it counts 0, 1, 2..., key the assembler by index. Check: a 60 s log shows the pattern.
+1. Fragment index: log byte 4 for every fragment of several frames. If it counts 0, 1, 2..., key the assembler by index. Check: a 60 s log shows the pattern. Result: byte 4 is a count, not an index (protocol.md "Phase 0 results").
 2. Keepalive: stream for 10 minutes without re-sending open video. Check: frames still arriving at the end, or note the interval at which they stop.
 3. AP security: is `Suear-XXXX` open or password-protected? Decides what `WifiNetworkSpecifier` needs.
 4. Two clients: does the scope serve two phones, or does the second one steal the stream? Decides the error message.
@@ -155,7 +155,7 @@ Using the existing C client on the phone:
 ### Phase 4: the real viewer
 
 - Rotation with the roll filter, circular mask option, battery and charging in the top bar, reconnect handling, keep screen on, pinch zoom, settings sheet with DataStore.
-- Check: twist the probe and the picture stays upright, with and without the mask; plug in the charger and the bolt appears within one status interval (about 4 s); power-cycle the scope and the app recovers without a tap.
+- Check: twist the probe and the picture stays upright, with and without the mask; plug in the charger and the bolt appears within one status interval (1.5 s seen in Phase 0 at a low battery, about 4 s documented before); power-cycle the scope and the app recovers without a tap.
 
 ### Phase 5: snapshots and polish
 
