@@ -1,0 +1,109 @@
+package dev.aldis.endope.viewer.chrome
+
+import dev.aldis.endope.protocol.Accel
+import dev.aldis.endope.protocol.Battery
+import dev.aldis.endope.protocol.SessionState
+import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.wifi.ScopeNetwork
+
+// The viewer's chrome (top bar, chip, snackbar, screen lock) is drawn by Compose; every decision behind it lives here as
+// a plain function, so the rules run in JVM tests.
+
+/** How well the link to the scope is doing: the dot in the top bar is green, amber or grey. */
+enum class ConnectionQuality { Streaming, Reconnecting, Down }
+
+/**
+ * The link quality from the network and the session. Streaming needs both up. A search or a lost network, and a session
+ * that is connecting or reconnecting, are amber because the app is winning the link back by itself. Nothing running, or a
+ * failed session, is grey.
+ */
+fun connectionQuality(network: ScopeNetwork, session: SessionState): ConnectionQuality = when (network) {
+    is ScopeNetwork.Connected -> when (session) {
+        SessionState.Streaming -> ConnectionQuality.Streaming
+        SessionState.Connecting, SessionState.Reconnecting -> ConnectionQuality.Reconnecting
+        SessionState.Idle, is SessionState.Failed -> ConnectionQuality.Down
+    }
+    ScopeNetwork.Searching, ScopeNetwork.Lost -> ConnectionQuality.Reconnecting
+    ScopeNetwork.Idle, is ScopeNetwork.Unavailable -> ConnectionQuality.Down
+}
+
+/** The pill over the picture while the link is being won back. */
+enum class StatusChip { Connecting, Reconnecting }
+
+/**
+ * The chip to show, or null when the link is not being won back. Without a picture there is nothing to be "reconnecting"
+ * to, so the chip says connecting.
+ */
+fun statusChipFor(quality: ConnectionQuality, hasPicture: Boolean): StatusChip? = when {
+    quality != ConnectionQuality.Reconnecting -> null
+    hasPicture -> StatusChip.Reconnecting
+    else -> StatusChip.Connecting
+}
+
+/** Whether the last picture is shown dimmed: while the link is being won back, so the stale frame reads as stale. */
+fun isPictureDimmed(quality: ConnectionQuality): Boolean = quality == ConnectionQuality.Reconnecting
+
+/** Which battery drawing the top bar uses. */
+enum class BatteryIcon { Unknown, Empty, Low, Half, Full }
+
+private const val EMPTY_UP_TO_PERCENT = 10
+private const val LOW_UP_TO_PERCENT = 35
+private const val HALF_UP_TO_PERCENT = 70
+
+/** The battery drawing for a level; no reading yet is [BatteryIcon.Unknown]. */
+fun batteryIconFor(battery: Battery?): BatteryIcon = when {
+    battery == null -> BatteryIcon.Unknown
+    battery.percent <= EMPTY_UP_TO_PERCENT -> BatteryIcon.Empty
+    battery.percent <= LOW_UP_TO_PERCENT -> BatteryIcon.Low
+    battery.percent <= HALF_UP_TO_PERCENT -> BatteryIcon.Half
+    else -> BatteryIcon.Full
+}
+
+/** The percentage beside the battery, such as `85%`, or `--` before the first reading. */
+fun batteryTextFor(battery: Battery?): String = if (battery == null) "--" else "${battery.percent}%"
+
+/** Whether the bolt shows: only for a reading that says charging. */
+fun showsChargingBolt(battery: Battery?): Boolean = battery?.charging == true
+
+/** The level at which the low-battery snackbar fires, in percent. */
+const val LOW_BATTERY_PERCENT = 20
+
+/**
+ * What the low-battery rule decided for one reading.
+ *
+ * @property armed whether the next reading may show the snackbar.
+ * @property show whether to show it now.
+ */
+data class LowBatteryStep(val armed: Boolean, val show: Boolean)
+
+/**
+ * The low-battery rule, called for every battery reading with the [armed] flag it returned last time (true at the start).
+ * It shows once when the level reaches 20% or below while not charging, then stays quiet. It arms again when the level
+ * is back above 20%, when the scope is charging, and when there is no reading, which is what a new session starts with.
+ * So the snackbar comes back after a recovery or after charging has started and stopped, and not before.
+ */
+fun lowBatteryStep(armed: Boolean, battery: Battery?): LowBatteryStep {
+    if (battery == null || battery.charging || battery.percent > LOW_BATTERY_PERCENT) {
+        return LowBatteryStep(armed = true, show = false)
+    }
+    return LowBatteryStep(armed = false, show = armed)
+}
+
+/** Whether the screen is held on: only while the session streams, and only when the setting allows it. */
+fun keepScreenOnFor(session: SessionState, settings: ViewerSettings): Boolean =
+    settings.keepScreenOn && session == SessionState.Streaming
+
+/** The settings with the calibration cleared; every other choice stays. */
+fun resetCalibration(settings: ViewerSettings): ViewerSettings = settings.copy(uprightOffsetDegrees = 0.0)
+
+/** What the settings sheet's debug section shows. */
+data class DebugInfo(
+    val framesPerSecond: Double,
+    val framesDropped: Long,
+    val accel: Accel?,
+    val ssid: String?,
+    val version: String,
+)
+
+/** The raw accelerometer reading for the debug section, or `none` when the frame carried none. */
+fun formatAccel(accel: Accel?): String = if (accel == null) "none" else "x ${accel.x}  y ${accel.y}  z ${accel.z}"
