@@ -64,6 +64,17 @@ class ViewerStatusTest {
     }
 
     @Test
+    fun `a lost connection replaces the connecting and reconnecting words and nothing else`() {
+        val net = connected()
+        assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(net, SessionState.Reconnecting, true, 0, true))
+        assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(net, SessionState.Connecting, true, 0, true))
+        assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(ScopeNetwork.Lost, SessionState.Streaming, true, 0, true))
+        assertEquals(ReadoutLabel.Live, readoutLabel(net, SessionState.Streaming, true, 0, true))
+        assertEquals(ReadoutLabel.Failed, readoutLabel(net, SessionState.Failed("x"), true, 0, true), "keeps its reason")
+        assertEquals(ReadoutLabel.Stopped, readoutLabel(net, SessionState.Idle, true, 0, true))
+    }
+
+    @Test
     fun `frames that arrive but never decode are called out instead of reading as live`() {
         val net = connected()
         assertEquals(ReadoutLabel.CannotDecode, readoutLabel(net, SessionState.Streaming, false, 5))

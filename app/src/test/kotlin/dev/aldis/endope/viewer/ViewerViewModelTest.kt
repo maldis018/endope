@@ -1248,4 +1248,113 @@ class ViewerViewModelTest {
         assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
         assertEquals(1, sessions.created[0].stops)
     }
+
+    /** Lets [duration] of virtual time pass and runs what is due at the end of it. */
+    private fun TestScope.passTime(duration: kotlin.time.Duration) {
+        advanceTimeBy(duration)
+        runCurrent()
+    }
+
+    @Test
+    fun `a stream that stays up is never lost`() = runTest {
+        val vm = streamingViewModel()
+
+        passTime(120.seconds)
+
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `reconnecting turns to lost after 30 seconds and not before`() = runTest {
+        val vm = streamingViewModel()
+
+        sessions.created[0].state.value = SessionState.Reconnecting
+        passTime(30.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.connectionLost, "29.999 seconds in")
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.connectionLost, "30 seconds in")
+    }
+
+    @Test
+    fun `a lost network counts as reconnecting for the same 30 seconds`() = runTest {
+        val vm = streamingViewModel()
+
+        connection.state.value = ScopeNetwork.Lost
+        passTime(29.seconds)
+        assertFalse(vm.uiState.value.connectionLost)
+
+        passTime(1.seconds)
+        assertTrue(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `the 30 seconds run on through a failed session that is started again`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+
+        session.state.value = SessionState.Reconnecting
+        passTime(20.seconds)
+        session.state.value = SessionState.Failed("no frames")
+        passTime(5.seconds)
+        session.state.value = SessionState.Connecting
+        passTime(5.seconds)
+
+        assertTrue(vm.uiState.value.connectionLost, "30 seconds after the first drop, whatever the states in between")
+    }
+
+    @Test
+    fun `frames coming back clear lost at once`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.state.value = SessionState.Reconnecting
+        passTime(45.seconds)
+        assertTrue(vm.uiState.value.connectionLost)
+
+        session.state.value = SessionState.Streaming
+        runCurrent()
+
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `frames coming back before 30 seconds reset the timer, and a second outage starts a fresh 30`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.state.value = SessionState.Reconnecting
+        passTime(25.seconds)
+
+        session.state.value = SessionState.Streaming
+        passTime(10.seconds)
+        session.state.value = SessionState.Reconnecting
+        passTime(29.seconds)
+        assertFalse(vm.uiState.value.connectionLost, "29 seconds into the second outage, 64 since the first drop")
+
+        passTime(1.seconds)
+        assertTrue(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `a second outage after a lost one needs a full 30 seconds again`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.state.value = SessionState.Reconnecting
+        passTime(40.seconds)
+        session.state.value = SessionState.Streaming
+        runCurrent()
+
+        session.state.value = SessionState.Reconnecting
+        passTime(29.seconds)
+
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `a link that is not running is not lost`() = runTest {
+        val vm = viewModel()
+
+        passTime(120.seconds)
+
+        assertFalse(vm.uiState.value.connectionLost, "nothing was ever started")
+    }
 }

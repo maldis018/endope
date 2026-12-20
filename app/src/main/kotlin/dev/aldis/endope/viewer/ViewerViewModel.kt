@@ -13,12 +13,15 @@ import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.viewer.chrome.ConnectionQuality
+import dev.aldis.endope.viewer.chrome.connectionQuality
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -36,12 +39,19 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** How long the scope's Wi-Fi is kept after the app leaves the screen, so switching apps does not re-ask the user. */
 private val NETWORK_HOLD_AFTER_STOP = 60.seconds
+
+/**
+ * How long the link may be won back without a picture before the viewer says the connection is lost. The app keeps
+ * trying after that; the label only stops promising that it is about to come back.
+ */
+internal val CONNECTION_LOST_AFTER = 30.seconds
 
 /** How long to wait before starting a session again after it failed for a reason other than a VPN. */
 private val RETRY_AFTER_FAILURE = 3.seconds
@@ -55,6 +65,8 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property framesPerSecond complete frames per second the session received over the last two seconds.
  * @property decodeFailures frames that arrived but did not decode and were skipped.
  * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
+ * @property connectionLost the link has been reconnecting for [CONNECTION_LOST_AFTER] without streaming again; the app
+ * still keeps trying, and a returning picture clears this at once.
  * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
  * @property battery the scope's last battery status in this session, or null before the first.
  * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
@@ -68,6 +80,7 @@ data class ViewerUiState(
     val framesPerSecond: Double,
     val decodeFailures: Long = 0,
     val vpnBlocked: Boolean = false,
+    val connectionLost: Boolean = false,
     val keepViewer: Boolean = false,
     val battery: Battery? = null,
     val accel: Accel? = null,
@@ -77,6 +90,14 @@ data class ViewerUiState(
 
 /** The network state with whether the viewer has been showing: set on Connected, cleared when the request fails. */
 private data class NetworkView(val network: ScopeNetwork, val viewerShown: Boolean)
+
+/** The flags and the battery reading the UI state takes from separate flows. */
+private data class LinkExtras(
+    val vpnBlocked: Boolean,
+    val reconnectDeclined: Boolean,
+    val battery: Battery?,
+    val connectionLost: Boolean,
+)
 
 /** What the session has produced so far; [accel] and [jpeg] belong to [frame], so they change together. */
 private data class Picture(
@@ -110,6 +131,7 @@ class ViewerViewModel(
     private val scope: CoroutineScope,
     private val networkHold: Duration = NETWORK_HOLD_AFTER_STOP,
     private val retryAfterFailure: Duration = RETRY_AFTER_FAILURE,
+    private val connectionLostAfter: Duration = CONNECTION_LOST_AFTER,
 ) : ViewModel(scope) {
     private val foreground = MutableStateFlow(false)
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
@@ -145,6 +167,21 @@ class ViewerViewModel(
         )
     }.stateIn(scope, SharingStarted.Eagerly, NetworkView(connection.state.value, viewerShown = false))
 
+    /**
+     * True once the link has been reconnecting (see [connectionQuality]) for [connectionLostAfter] without a break.
+     * Any other quality, such as streaming again, cancels the wait and clears it, so the next outage starts a fresh one.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val connectionLost: StateFlow<Boolean> = combine(networkView, sessionState) { view, session ->
+        connectionQuality(view.network, session) == ConnectionQuality.Reconnecting
+    }.distinctUntilChanged().transformLatest { reconnecting ->
+        emit(false)
+        if (reconnecting) {
+            delay(connectionLostAfter)
+            emit(true)
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
     private var releaseJob: Job? = null
 
     /** Debug builds set this from the launch intent; see [cameraAddressFor]. Null means the real scope. */
@@ -154,11 +191,14 @@ class ViewerViewModel(
         networkView,
         sessionState,
         picture,
-        combine(vpnBlocked, reconnectDeclined, battery) { vpn, declined, battery -> Triple(vpn, declined, battery) },
+        combine(vpnBlocked, reconnectDeclined, battery, connectionLost) { vpn, declined, battery, lost ->
+            LinkExtras(vpn, declined, battery, lost)
+        },
         combine(pictures.failures, failuresBefore, settingsStore.settings) { failures, before, settings ->
             (failures - before) to settings
         },
-    ) { view, session, picture, (vpn, declined, battery), (failures, settings) ->
+    ) { view, session, picture, extras, (failures, settings) ->
+        val (vpn, declined, battery, lost) = extras
         ViewerUiState(
             network = view.network,
             session = session,
@@ -166,6 +206,7 @@ class ViewerViewModel(
             framesPerSecond = picture.framesPerSecond,
             decodeFailures = failures,
             vpnBlocked = vpn,
+            connectionLost = lost,
             keepViewer = view.viewerShown && !vpn && !declined,
             battery = battery,
             accel = picture.accel,

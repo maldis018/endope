@@ -49,13 +49,27 @@ fun screenFor(network: ScopeNetwork, vpnBlocked: Boolean = false, keepViewer: Bo
     }
 
 /** The short state word in the viewer's readout. */
-enum class ReadoutLabel { Connecting, Live, Reconnecting, Stopped, Failed, CannotDecode }
+enum class ReadoutLabel { Connecting, Live, Reconnecting, ConnectionLost, Stopped, Failed, CannotDecode }
 
 /**
  * The state word for the readout. Without a network the viewer is waiting for it to come back. Frames that arrive but
  * never decode would otherwise read as a healthy stream over a black screen, so they get their own word.
+ *
+ * Once the view model says the connection is [connectionLost] (the link has been won back for too long), the words for
+ * connecting and reconnecting become [ReadoutLabel.ConnectionLost]; a failure keeps its own word, which has the reason.
  */
 fun readoutLabel(
+    network: ScopeNetwork,
+    session: SessionState,
+    hasPicture: Boolean,
+    decodeFailures: Long,
+    connectionLost: Boolean = false,
+): ReadoutLabel = readoutLabelBeforeLoss(network, session, hasPicture, decodeFailures).let { label ->
+    val winningBack = label == ReadoutLabel.Connecting || label == ReadoutLabel.Reconnecting
+    if (connectionLost && winningBack) ReadoutLabel.ConnectionLost else label
+}
+
+private fun readoutLabelBeforeLoss(
     network: ScopeNetwork,
     session: SessionState,
     hasPicture: Boolean,
