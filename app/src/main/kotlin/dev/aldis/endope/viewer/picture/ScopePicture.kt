@@ -28,6 +28,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
@@ -90,11 +91,16 @@ fun ScopePicture(
 
     // The long press and the TalkBack action both calibrate; the double tap and the other action both reset the zoom.
     val calibrate = {
-        rotation.calibrate()?.let { offset ->
+        val offset = rotation.calibrate()
+        if (offset != null) {
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             currentOnCalibrated(offset)
         }
+        offset != null
     }
+    val view = LocalView.current
+    val calibratedMessage = stringResource(R.string.viewer_calibrated)
+    val noTiltMessage = stringResource(R.string.viewer_calibrate_no_tilt)
     val resetZoom = { transform = PictureTransform() }
     val calibrateLabel = stringResource(R.string.viewer_action_calibrate)
     val resetZoomLabel = stringResource(R.string.viewer_action_reset_zoom)
@@ -106,8 +112,10 @@ fun ScopePicture(
             .semantics(mergeDescendants = true) {
                 customActions = listOf(
                     CustomAccessibilityAction(calibrateLabel) {
-                        calibrate()
-                        true
+                        // Nothing to calibrate against before the first tilt reading: say so, and report the failure.
+                        val done = calibrate()
+                        announce(view, if (done) calibratedMessage else noTiltMessage)
+                        done
                     },
                     CustomAccessibilityAction(resetZoomLabel) {
                         resetZoom()
@@ -132,7 +140,8 @@ fun ScopePicture(
             .pointerInput(Unit) {
                 detectTapGestures(
                     onDoubleTap = { resetZoom() },
-                    onLongPress = { calibrate() },
+                    // The result matters only to the accessibility action.
+                    onLongPress = { calibrate().let {} },
                 )
             },
         contentAlignment = Alignment.Center,
@@ -170,3 +179,7 @@ private val PictureTransformSaver = listSaver<PictureTransform, Float>(
     save = { listOf(it.zoom, it.panX, it.panY) },
     restore = { PictureTransform(it[0], it[1], it[2]) },
 )
+
+/** Tells a TalkBack user what a custom action did, since its result is otherwise silent. */
+@Suppress("DEPRECATION") // announceForAccessibility is deprecated in API 36 but has no replacement for a one-off result.
+private fun announce(view: android.view.View, message: String) = view.announceForAccessibility(message)

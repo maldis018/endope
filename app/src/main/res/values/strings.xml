@@ -25,6 +25,8 @@
     <string name="viewer_picture_description">Live picture from the scope</string>
     <string name="viewer_action_calibrate">Calibrate this way up</string>
     <string name="viewer_action_reset_zoom">Reset zoom</string>
+    <string name="viewer_calibrated">Calibrated</string>
+    <string name="viewer_calibrate_no_tilt">No tilt reading yet</string>
     <string name="viewer_readout">%1$s  %2$s fps</string>
     <string name="viewer_state_connecting">Connecting</string>
     <string name="viewer_state_live">Live</string>
