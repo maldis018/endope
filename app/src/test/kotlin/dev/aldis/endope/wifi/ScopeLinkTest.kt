@@ -63,6 +63,22 @@ private class FakePlatform : WifiPlatform<Net> {
     fun identified(network: Net, accessPoint: ScopeAccessPoint) =
         identifying.last { it.first == network }.second(accessPoint)
 
+    inner class Timer(val delay: Duration, val action: () -> Unit) : Registration {
+        var cancelled = false
+
+        override fun cancel() {
+            cancelled = true
+        }
+
+        fun fire() {
+            if (!cancelled) action()
+        }
+    }
+
+    val timers = mutableListOf<Timer>()
+
+    override fun schedule(delay: Duration, action: () -> Unit) = Timer(delay, action).also { timers += it }
+
     var stored: KnownScope? = null
 
     override fun loadKnownScope() = stored
@@ -555,19 +571,146 @@ class ScopeLinkTest {
     }
 
     @Test
-    fun `a lost network is not asked for again without the permission or with Wi-Fi off`() {
+    fun `a lost network is not asked for again without the permission`() {
         connectThroughDialog()
         platform.granted.clear()
-        events().onLost(Net(1))
-        assertEquals(listOf("scope"), platform.registered.map { it.kind })
 
-        platform.granted += NEARBY
-        link.connect()
-        events().onAvailable(Net(2))
-        platform.wifiEnabled = false
-        events().onLost(Net(2))
-        assertEquals(listOf("scope", "exact"), platform.registered.map { it.kind })
+        events().onLost(Net(1))
+
+        assertEquals(listOf("scope"), platform.registered.map { it.kind })
         assertEquals(LinkState.Lost, link.state)
+    }
+
+    /** Connects through the dialog, learns [SCOPE], loses the network, and returns the reconnect request. */
+    private fun loseConnectedScope(): FakePlatform.Request {
+        connectThroughDialog()
+        events().onLost(Net(1))
+        return platform.live.single()
+    }
+
+    @Test
+    fun `Wi-Fi turned off while reconnecting shows WifiOff, keeps the request, and connect leaves it alone`() {
+        val reconnect = loseConnectedScope()
+
+        reconnect.events.onWifiDisabled()
+        link.connect()
+
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), link.state)
+        assertEquals(listOf(reconnect), platform.live)
+    }
+
+    @Test
+    fun `Wi-Fi back on after that registers the reconnect afresh and goes back to Lost`() {
+        val reconnect = loseConnectedScope()
+        reconnect.events.onWifiDisabled()
+
+        reconnect.events.onWifiEnabled()
+
+        assertTrue(reconnect.cancelled)
+        val fresh = platform.live.single()
+        assertEquals(SCOPE, fresh.exact)
+        assertEquals(LinkState.Lost, link.state)
+        fresh.events.onAvailable(Net(2))
+        assertEquals(LinkState.Connected(Net(2), null), link.state)
+    }
+
+    @Test
+    fun `the Wi-Fi state reported right after registering does not start the reconnect over`() {
+        val reconnect = loseConnectedScope()
+
+        reconnect.events.onWifiEnabled()
+
+        assertEquals(listOf(reconnect), platform.live)
+        assertEquals(2, platform.registered.size)
+    }
+
+    @Test
+    fun `the reconnect ending while Wi-Fi is off waits for Wi-Fi instead of giving up`() {
+        val reconnect = loseConnectedScope()
+        reconnect.events.onWifiDisabled()
+
+        reconnect.events.onUnavailable()
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), link.state)
+
+        reconnect.events.onWifiEnabled()
+        assertEquals(LinkState.Lost, link.state)
+        assertEquals(SCOPE, platform.live.single().exact)
+    }
+
+    @Test
+    fun `Wi-Fi back on with the permission revoked leaves Lost with no request, so connect can start over`() {
+        val reconnect = loseConnectedScope()
+        reconnect.events.onWifiDisabled()
+        platform.granted.clear()
+
+        reconnect.events.onWifiEnabled()
+        assertTrue(platform.live.isEmpty())
+        assertEquals(LinkState.Lost, link.state)
+
+        link.connect()
+        assertEquals(LinkState.Unavailable(Reason.PermissionDenied), link.state)
+    }
+
+    @Test
+    fun `a lost network is asked for again even when Wi-Fi is already going off`() {
+        connectThroughDialog()
+        platform.wifiEnabled = false
+
+        events().onLost(Net(1))
+
+        assertEquals(SCOPE, platform.live.single().exact)
+    }
+
+    @Test
+    fun `Wi-Fi turned off after a loss with nothing to reconnect to stays Lost`() {
+        link.connect()
+        events().onAvailable(Net(1))
+        events().onLost(Net(1))
+
+        events().onWifiDisabled()
+
+        assertEquals(LinkState.Lost, link.state)
+    }
+
+    @Test
+    fun `while Lost the reconnect is registered afresh every interval, then gives up and keeps the pair`() {
+        loseConnectedScope()
+        assertEquals(REARM_EVERY, platform.timers.single().delay)
+
+        repeat(MAX_REARMS) {
+            val before = platform.live.single()
+            platform.timers.last().fire()
+            assertTrue(before.cancelled)
+            assertEquals(SCOPE, platform.live.single().exact)
+            assertEquals(LinkState.Lost, link.state)
+        }
+        platform.timers.last().fire()
+
+        assertEquals(LinkState.Unavailable(Reason.NotFound), link.state)
+        assertTrue(platform.live.isEmpty())
+        assertEquals(SCOPE, platform.stored?.accessPoint)
+        assertEquals(2 + MAX_REARMS, platform.registered.size)
+    }
+
+    @Test
+    fun `the interval passing while Wi-Fi is off does nothing`() {
+        val reconnect = loseConnectedScope()
+        reconnect.events.onWifiDisabled()
+
+        platform.timers.single().fire()
+
+        assertEquals(listOf(reconnect), platform.live)
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), link.state)
+    }
+
+    @Test
+    fun `releasing stops the interval`() {
+        loseConnectedScope()
+        val timer = platform.timers.single()
+
+        link.release()
+
+        assertTrue(timer.cancelled)
     }
 
     @Test
@@ -694,5 +837,16 @@ class ScopeLinkTest {
         events().onUnavailable()
 
         assertEquals(other, platform.stored?.accessPoint)
+    }
+
+    @Test
+    fun `the interval passing after the reconnect connected changes nothing`() {
+        val reconnect = loseConnectedScope()
+        reconnect.events.onAvailable(Net(2))
+
+        platform.timers.single().fire()
+
+        assertEquals(LinkState.Connected(Net(2), null), link.state)
+        assertEquals(listOf(reconnect), platform.live)
     }
 }

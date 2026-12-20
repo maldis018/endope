@@ -26,7 +26,8 @@ sealed interface ScopeNetwork {
     /**
      * Was Connected, and the network went away. When the scope's access point is known and approved, the connector
      * asks for it again at once, so the state returns to Connected (with a new network) without a tap once the scope
-     * is back; [WifiConnector.connect] leaves that request alone. Otherwise the old request stays registered until
+     * is back, or to Unavailable(WifiOff) while Wi-Fi is off and back to Lost when it is on; [WifiConnector.connect]
+     * leaves that request alone. After ten minutes without the scope it gives up with Unavailable(NotFound). Otherwise the old request stays registered until
      * [WifiConnector.connect] or [WifiConnector.release]. If asking again fails, that is logged and no request is left.
      */
     data object Lost : ScopeNetwork

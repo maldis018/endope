@@ -36,6 +36,12 @@ internal interface LinkEvents<N> {
 
     /** Wi-Fi was turned off. Only [WifiPlatform.requestScope] reports it; a held network reports [onLost] instead. */
     fun onWifiDisabled()
+
+    /**
+     * Wi-Fi is on. Only [WifiPlatform.requestScope] reports it, and also once right after registering (the broadcast
+     * is sticky), so it only means something after [onWifiDisabled].
+     */
+    fun onWifiEnabled()
 }
 
 /**
@@ -44,6 +50,18 @@ internal interface LinkEvents<N> {
  * is Unavailable(NotFound), the access point is forgotten, and the next connect() asks with the dialog again.
  */
 internal val EXACT_CONNECT_TIMEOUT: Duration = 20.seconds
+
+/**
+ * While Lost, the reconnect request is registered afresh this often. Android's WifiNetworkFactory can drop a pending
+ * specifier request and never act on it again while it stays registered (seen on the tablet after Wi-Fi was turned
+ * off and on), so a fresh request is the only way to make it look again.
+ */
+internal val REARM_EVERY: Duration = 30.seconds
+
+/** How many times [REARM_EVERY] runs before the reconnect gives up with Unavailable(NotFound): ten minutes. */
+internal const val MAX_REARMS = 20
+
+private val WIFI_OFF = LinkState.Unavailable(ScopeNetwork.Reason.WifiOff)
 
 /** What [ScopeLink] needs from Android. [WifiConnector] implements it over ConnectivityManager and WifiManager. */
 internal interface WifiPlatform<N> {
@@ -77,6 +95,9 @@ internal interface WifiPlatform<N> {
      * [onIdentified] from any thread when the reply names one. Says nothing otherwise.
      */
     fun identify(network: N, onIdentified: (ScopeAccessPoint) -> Unit)
+
+    /** Runs [action] once after [delay] unless the returned registration is cancelled first. */
+    fun schedule(delay: Duration, action: () -> Unit): Registration
 
     /** The scope remembered by [saveKnownScope], across app restarts, or null. */
     fun loadKnownScope(): KnownScope?
@@ -146,12 +167,13 @@ internal class ScopeLink<N : Any>(
     }
 
     /**
-     * See [WifiConnector.connect]. A no-op while Searching, Connected, or reconnecting after Lost, so the live request
-     * is never doubled and a pending exact reconnect (which has no time limit) is never cut short.
+     * See [WifiConnector.connect]. A no-op while Searching, Connected, or reconnecting after Lost (Lost, or
+     * Unavailable(WifiOff) while that reconnect waits for Wi-Fi), so the live request is never doubled and a pending
+     * reconnect is never cut short.
      */
     fun connect(): Unit = synchronized(lock) {
         if (state == LinkState.Searching || state is LinkState.Connected) return
-        if (state == LinkState.Lost && attempt?.reconnecting == true) return
+        if (attempt?.reconnecting == true && (state == LinkState.Lost || state == WIFI_OFF)) return
         cancelAttempt()
 
         val joined = joinedScope()
@@ -246,28 +268,32 @@ internal class ScopeLink<N : Any>(
     private fun cancelAttempt() {
         val live = attempt ?: return
         attempt = null
+        live.timer?.cancel()
         live.registration?.cancel()
     }
 
     /**
      * After the live network was lost, asks for the remembered, approved access point again so Android reconnects on
-     * its own when the scope is back. The state stays Lost meanwhile. Skipped for an unapproved pair (its request
-     * would pop up a dialog on its own), without the permission or with Wi-Fi off; then connect() starts over. A
-     * request that fails is logged and leaves the state Lost with no request, since this runs in a network callback
-     * where an exception would end the app.
+     * its own when the scope is back. The state is Lost meanwhile, or Unavailable(WifiOff) while Wi-Fi is off; the
+     * request is registered afresh when Wi-Fi comes back and every [REARM_EVERY] while Lost, [rearmsLeft] more times,
+     * then gives up with Unavailable(NotFound). Skipped for an unapproved pair (its request would pop up a dialog on
+     * its own) and without the permission; then connect() starts over. A request that fails is logged and leaves the
+     * state Lost with no request, since this runs in a network callback where an exception would end the app.
      */
-    private fun reconnect() {
+    private fun reconnect(rearmsLeft: Int = MAX_REARMS) {
         val scope = known?.takeIf { it.approved } ?: return
-        if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty() || !platform.isWifiEnabled()) return
+        if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty()) return
         cancelAttempt()
-        val next = Attempt(joinedNetwork = null, exact = scope.accessPoint, reconnecting = true)
+        val next = Attempt(joinedNetwork = null, exact = scope.accessPoint, reconnecting = true, rearmsLeft = rearmsLeft)
         attempt = next
         try {
             next.registration = platform.requestScope(next, scope.accessPoint, giveUpAfter = null)
         } catch (e: RuntimeException) {
             attempt = null
             log("Could not ask for the lost scope network again", e)
+            return
         }
+        next.timer = platform.schedule(REARM_EVERY) { next.onRearmDue() }
     }
 
     /**
@@ -279,8 +305,13 @@ internal class ScopeLink<N : Any>(
         private val joinedNetwork: N?,
         private val exact: ScopeAccessPoint? = null,
         val reconnecting: Boolean = false,
+        private val rearmsLeft: Int = 0,
     ) : LinkEvents<N> {
         var registration: Registration? = null
+        var timer: Registration? = null
+
+        /** Wi-Fi went off while this reconnect was pending, so Wi-Fi coming back must register it afresh. */
+        private var wifiWasOff = false
 
         override fun onAvailable(network: N) = whenLive {
             if (joinedNetwork != null && network != joinedNetwork) return@whenLive
@@ -309,14 +340,43 @@ internal class ScopeLink<N : Any>(
         }
 
         override fun onWifiDisabled() = whenLive {
-            // Android may leave the request hanging with Wi-Fi off; end it so connect() can start over.
-            if (state == LinkState.Searching) {
+            when {
+                // Android may leave the request hanging with Wi-Fi off; end it so connect() can start over.
+                state == LinkState.Searching -> {
+                    cancelAttempt()
+                    state = WIFI_OFF
+                }
+                // A pending reconnect keeps its place and starts afresh once Wi-Fi is back.
+                reconnecting && state == LinkState.Lost -> {
+                    wifiWasOff = true
+                    state = WIFI_OFF
+                }
+            }
+        }
+
+        override fun onWifiEnabled() = whenLive {
+            // Android keeps the old request registered after Wi-Fi comes back but never acts on it again.
+            if (wifiWasOff) {
+                // Cancelled first, so a reconnect skipped for a missing permission leaves connect() free to start over.
                 cancelAttempt()
-                state = LinkState.Unavailable(ScopeNetwork.Reason.WifiOff)
+                state = LinkState.Lost
+                reconnect()
+            }
+        }
+
+        /** [REARM_EVERY] passed while Lost: register afresh, or give up once [rearmsLeft] is used up. */
+        fun onRearmDue() = whenLive {
+            if (state != LinkState.Lost) return@whenLive
+            cancelAttempt()
+            if (rearmsLeft > 0) {
+                reconnect(rearmsLeft - 1)
+            } else {
+                state = LinkState.Unavailable(ScopeNetwork.Reason.NotFound)
             }
         }
 
         override fun onUnavailable() = whenLive {
+            // A reconnect waiting in WifiOff stays: Wi-Fi coming back registers it afresh anyway.
             if (exact != null) exactFailed(exact)
             if (state == LinkState.Searching || (reconnecting && state == LinkState.Lost)) {
                 val reason = if (platform.isWifiEnabled()) ScopeNetwork.Reason.NotFound else ScopeNetwork.Reason.WifiOff
