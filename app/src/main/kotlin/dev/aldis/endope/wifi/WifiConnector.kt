@@ -39,6 +39,8 @@ private const val TAG = "WifiConnector"
 private const val PREFS = "wifi_connector"
 private const val KEY_SSID = "scope_ssid"
 private const val KEY_BSSID = "scope_bssid"
+private const val KEY_APPROVED = "scope_approved"
+private const val KEY_CONFIRMED = "scope_confirmed"
 
 /** How long the camera gets to name its access point after connecting; the session's own devinfo runs alongside. */
 private val IDENTIFY_TIMEOUT = 1.seconds
@@ -62,7 +64,9 @@ class WifiConnector(context: Context) {
     val state: StateFlow<ScopeNetwork> = _state.asStateFlow()
 
     private val platform = AndroidWifiPlatform()
-    private val link = ScopeLink(platform, Build.VERSION.SDK_INT) { _state.value = it.toScopeNetwork() }
+    private val link = ScopeLink(platform, Build.VERSION.SDK_INT, { message, e -> Log.w(TAG, message, e) }) {
+        _state.value = it.toScopeNetwork()
+    }
 
     /**
      * Runtime permissions still needed before [connect] can request a network; empty when none (already on a `Suear-`
@@ -74,14 +78,18 @@ class WifiConnector(context: Context) {
     /**
      * Uses the current Wi-Fi network if its SSID starts with `Suear-`; otherwise requests one with
      * WifiNetworkSpecifier (SSID prefix `Suear-`, open network, no internet capability required). A no-op while
-     * Searching or Connected. The SSID is only readable with location access, so on API 33 and up this always takes
-     * the specifier path.
+     * Searching, Connected, or reconnecting after Lost (see below), so calling it on every start is safe. The SSID is
+     * only readable with location access, so on API 33 and up this always takes the specifier path.
      *
      * Once the camera has named its access point on a connection (devinfo carries the SSID and BSSID), that pair is
-     * remembered across restarts and asked for by exact SSID and BSSID instead, which Android connects to without a
-     * dialog after the user approved it once. That request gives up after 20 s (Unavailable(NotFound)) and the pair
-     * is forgotten, so the next connect() shows the dialog again. A Connected network that is lost is asked for again
-     * the same way at once, so the state goes from Lost back to Connected on its own when the scope returns.
+     * remembered across restarts and asked for by exact SSID and BSSID instead. Android connects to it without a
+     * dialog when the user approved that access point for this app before; a pair learned from a network joined in
+     * Settings shows a one-network dialog the first time. That request gives up after 20 s (Unavailable(NotFound)):
+     * a pair that has connected this way before is kept and the next connect() uses the dialog once; one that never
+     * has is forgotten. When a Connected network is lost and its pair was approved, it is asked for again the same way
+     * at once with no time limit, so the state goes from Lost back to Connected on its own when the scope returns.
+     * Android only accepts that request while the app is in the foreground; in the background it ends with
+     * Unavailable(NotFound) and the next connect() starts over.
      */
     fun connect() = link.connect()
 
@@ -89,8 +97,10 @@ class WifiConnector(context: Context) {
      * Sends a devinfo request to [address] (192.168.1.1, or the debug override) over the current Wi-Fi network, with
      * sockets bound to that network. If a reply with the right magic, seq and command arrives within [timeout], goes to
      * Connected(network, ssid) holding a no-internet request, as the already-joined path does, and returns true; the
-     * SSID is the one the reply names, or null. Otherwise leaves the state as it was and returns false. Already
-     * Connected: returns true without probing. Needs no runtime permission and never throws (apart from cancellation).
+     * SSID is the one the reply names, or null. Without such a reply it leaves the state as it was and returns false.
+     * If the camera answers but holding its network fails, it returns false with the state Idle or
+     * Unavailable(PermissionDenied), since any earlier request was already replaced. Already Connected: returns true
+     * without probing. Needs no runtime permission and never throws (apart from cancellation).
      *
      * A home router at 192.168.1.1 does not count: only the camera answers this protocol.
      */
@@ -113,6 +123,9 @@ class WifiConnector(context: Context) {
      * True when the app may not use [network] because a VPN holds its traffic: an always-on VPN without bypass makes
      * `Network.bindSocket` fail with EPERM, so no socket can reach the scope. Tries a throwaway socket, closed either
      * way. False also when binding fails for another reason.
+     *
+     * @throws java.net.SocketException when the throwaway socket can't be created at all (for example, the process is
+     *   out of file descriptors).
      */
     fun vpnBlocks(network: Network): Boolean =
         bindingRefused(network::bindSocket, { (it as? ErrnoException)?.errno }, OsConstants.EPERM)
@@ -186,19 +199,27 @@ class WifiConnector(context: Context) {
             }
         }
 
-        override fun loadKnownScope(): ScopeAccessPoint? {
+        override fun loadKnownScope(): KnownScope? {
             val ssid = prefs.getString(KEY_SSID, null) ?: return null
             val bssid = prefs.getString(KEY_BSSID, null) ?: return null
             // A value MacAddress can't parse would make every exact request throw; treat it as nothing remembered.
-            return if (isScopeSsid(ssid) && isMacAddress(bssid)) ScopeAccessPoint(ssid, bssid) else null
+            if (!isScopeSsid(ssid) || !isMacAddress(bssid)) return null
+            return KnownScope(
+                ScopeAccessPoint(ssid, bssid),
+                approved = prefs.getBoolean(KEY_APPROVED, false),
+                confirmed = prefs.getBoolean(KEY_CONFIRMED, false),
+            )
         }
 
-        override fun saveKnownScope(accessPoint: ScopeAccessPoint?) {
+        override fun saveKnownScope(scope: KnownScope?) {
             prefs.edit {
-                if (accessPoint == null) {
-                    remove(KEY_SSID).remove(KEY_BSSID)
+                if (scope == null) {
+                    remove(KEY_SSID).remove(KEY_BSSID).remove(KEY_APPROVED).remove(KEY_CONFIRMED)
                 } else {
-                    putString(KEY_SSID, accessPoint.ssid).putString(KEY_BSSID, accessPoint.bssid)
+                    putString(KEY_SSID, scope.accessPoint.ssid)
+                    putString(KEY_BSSID, scope.accessPoint.bssid)
+                    putBoolean(KEY_APPROVED, scope.approved)
+                    putBoolean(KEY_CONFIRMED, scope.confirmed)
                 }
             }
         }

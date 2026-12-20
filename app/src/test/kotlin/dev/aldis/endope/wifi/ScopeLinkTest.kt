@@ -63,14 +63,14 @@ private class FakePlatform : WifiPlatform<Net> {
     fun identified(network: Net, accessPoint: ScopeAccessPoint) =
         identifying.last { it.first == network }.second(accessPoint)
 
-    var stored: ScopeAccessPoint? = null
+    var stored: KnownScope? = null
 
     override fun loadKnownScope() = stored
 
     var saves = 0
 
-    override fun saveKnownScope(accessPoint: ScopeAccessPoint?) {
-        stored = accessPoint
+    override fun saveKnownScope(scope: KnownScope?) {
+        stored = scope
         saves++
     }
 
@@ -92,7 +92,10 @@ private class FakePlatform : WifiPlatform<Net> {
 class ScopeLinkTest {
     private val platform = FakePlatform()
     private val published = mutableListOf<LinkState<Net>>()
-    private val link = ScopeLink(platform, sdkInt = 36) { published += it }
+    private val logged = mutableListOf<Throwable>()
+    private val link = newLink()
+
+    private fun newLink() = ScopeLink(platform, sdkInt = 36, log = { _, e -> logged += e }) { published += it }
 
     private fun events() = platform.registered.last().events
 
@@ -424,26 +427,29 @@ class ScopeLinkTest {
     }
 
     /** A link started after [SCOPE] was remembered in an earlier run. */
-    private fun linkKnowingScope(): ScopeLink<Net> {
-        platform.stored = SCOPE
-        return ScopeLink(platform, sdkInt = 36) { published += it }
+    private fun linkKnowingScope(approved: Boolean = true, confirmed: Boolean = false): ScopeLink<Net> {
+        platform.stored = KnownScope(SCOPE, approved, confirmed)
+        return newLink()
+    }
+
+    /** Connects through the dialog request and lets the camera name [SCOPE]. */
+    private fun connectThroughDialog(network: Net = Net(1)) {
+        link.connect()
+        events().onAvailable(network)
+        platform.identified(network, SCOPE)
     }
 
     @Test
-    fun `the camera naming its access point after a dialog connection is remembered and shown`() {
-        link.connect()
-        events().onAvailable(Net(1))
-        platform.identified(Net(1), SCOPE)
+    fun `the camera naming its access point after a dialog connection is remembered as approved and shown`() {
+        connectThroughDialog()
 
         assertEquals(LinkState.Connected(Net(1), "Suear-1b0b"), link.state)
-        assertEquals(SCOPE, platform.stored)
+        assertEquals(KnownScope(SCOPE, approved = true, confirmed = false), platform.stored)
     }
 
     @Test
     fun `the same access point named again is not saved again`() {
-        link.connect()
-        events().onAvailable(Net(1))
-        platform.identified(Net(1), SCOPE)
+        connectThroughDialog()
         platform.identified(Net(1), SCOPE)
 
         assertEquals(1, platform.saves)
@@ -465,10 +471,54 @@ class ScopeLinkTest {
     }
 
     @Test
-    fun `a lost network is asked for again by its exact access point, with no time limit, and comes back`() {
+    fun `an answer about a network the request has since replaced is ignored`() {
         link.connect()
         events().onAvailable(Net(1))
+        events().onLost(Net(1))
+        events().onAvailable(Net(2))
+
         platform.identified(Net(1), SCOPE)
+
+        assertEquals(LinkState.Connected(Net(2), null), link.state)
+        assertNull(platform.stored)
+    }
+
+    @Test
+    fun `the already-joined path learns the access point too, as not approved`() {
+        platform.current = CurrentWifi(Net(7), "\"Suear-1b0b\"")
+        link.connect()
+
+        platform.identified(Net(7), SCOPE)
+
+        assertEquals(KnownScope(SCOPE, approved = false, confirmed = false), platform.stored)
+    }
+
+    @Test
+    fun `a joined network naming an approved, confirmed pair keeps what is known about it`() {
+        linkKnowingScope(approved = true, confirmed = true)
+        val link = newLink()
+        platform.current = CurrentWifi(Net(7), "\"Suear-1b0b\"")
+        link.connect()
+
+        platform.identified(Net(7), SCOPE)
+
+        assertEquals(KnownScope(SCOPE, approved = true, confirmed = true), platform.stored)
+    }
+
+    @Test
+    fun `an exact request that connects confirms the pair`() {
+        val link = linkKnowingScope(approved = false)
+
+        link.connect()
+        events().onAvailable(Net(1))
+
+        assertEquals(KnownScope(SCOPE, approved = true, confirmed = true), platform.stored)
+        assertEquals(LinkState.Connected(Net(1), null), link.state)
+    }
+
+    @Test
+    fun `a lost network is asked for again by its exact access point, with no time limit, and comes back`() {
+        connectThroughDialog()
 
         events().onLost(Net(1))
         assertEquals(LinkState.Lost, link.state)
@@ -482,10 +532,31 @@ class ScopeLinkTest {
     }
 
     @Test
-    fun `a lost network is not asked for again without the permission or with Wi-Fi off`() {
+    fun `connect while the lost network is being asked for again keeps that request and the pair`() {
+        connectThroughDialog()
+        events().onLost(Net(1))
+        val again = platform.live.single()
+
         link.connect()
-        events().onAvailable(Net(1))
-        platform.identified(Net(1), SCOPE)
+
+        assertEquals(listOf(again), platform.live)
+        assertEquals(LinkState.Lost, link.state)
+        assertEquals(SCOPE, platform.stored?.accessPoint)
+    }
+
+    @Test
+    fun `a lost network whose pair was never approved is not asked for again`() {
+        link.adopt(Net(5), SCOPE)
+
+        events().onLost(Net(5))
+
+        assertEquals(LinkState.Lost, link.state)
+        assertEquals(listOf("hold"), platform.registered.map { it.kind })
+    }
+
+    @Test
+    fun `a lost network is not asked for again without the permission or with Wi-Fi off`() {
+        connectThroughDialog()
         platform.granted.clear()
         events().onLost(Net(1))
         assertEquals(listOf("scope"), platform.registered.map { it.kind })
@@ -500,16 +571,30 @@ class ScopeLinkTest {
     }
 
     @Test
-    fun `a failing request to get a lost network back leaves the state Lost`() {
-        link.connect()
-        events().onAvailable(Net(1))
-        platform.identified(Net(1), SCOPE)
+    fun `a failing request to get a lost network back is logged and leaves Lost without passing through Idle`() {
+        connectThroughDialog()
         platform.failNextRequest = IllegalStateException("too many requests")
+        published.clear()
 
         events().onLost(Net(1))
 
-        assertEquals(LinkState.Lost, link.state)
+        assertEquals(listOf<LinkState<Net>>(LinkState.Lost), published)
         assertTrue(platform.live.isEmpty())
+        assertEquals("too many requests", logged.single().message)
+
+        link.connect()
+        assertEquals(1, platform.live.size)
+    }
+
+    @Test
+    fun `a request for a lost network that ends without one goes Unavailable and keeps the pair`() {
+        connectThroughDialog()
+        events().onLost(Net(1))
+
+        events().onUnavailable()
+
+        assertEquals(LinkState.Unavailable(Reason.NotFound), link.state)
+        assertEquals(SCOPE, platform.stored?.accessPoint)
     }
 
     @Test
@@ -534,8 +619,8 @@ class ScopeLinkTest {
     }
 
     @Test
-    fun `an exact request that ends without a network forgets the access point, so the next connect asks for any`() {
-        val link = linkKnowingScope()
+    fun `an unconfirmed pair whose exact connect finds nothing is forgotten and not learned again`() {
+        val link = linkKnowingScope(confirmed = false)
         link.connect()
         events().onUnavailable()
 
@@ -544,19 +629,29 @@ class ScopeLinkTest {
 
         link.connect()
         assertEquals("scope", platform.registered.last().kind)
+        events().onAvailable(Net(1))
+        platform.identified(Net(1), SCOPE)
+        assertNull(platform.stored)
+
+        val other = ScopeAccessPoint("Suear-2c2c", "44:73:07:00:00:01")
+        platform.identified(Net(1), other)
+        assertEquals(other, platform.stored?.accessPoint)
     }
 
     @Test
-    fun `an exact request for a lost network that ends without one goes Unavailable and forgets`() {
+    fun `a confirmed pair whose exact connect finds nothing is kept, and only the next connect uses the dialog`() {
+        val link = linkKnowingScope(confirmed = true)
         link.connect()
-        events().onAvailable(Net(1))
-        platform.identified(Net(1), SCOPE)
-        events().onLost(Net(1))
-
         events().onUnavailable()
 
-        assertEquals(LinkState.Unavailable(Reason.NotFound), link.state)
-        assertNull(platform.stored)
+        assertEquals(KnownScope(SCOPE, approved = true, confirmed = true), platform.stored)
+
+        link.connect()
+        assertEquals("scope", platform.registered.last().kind)
+        events().onUnavailable()
+
+        link.connect()
+        assertEquals("exact", platform.registered.last().kind)
     }
 
     @Test
@@ -565,7 +660,7 @@ class ScopeLinkTest {
 
         events().onUnavailable()
 
-        assertEquals(SCOPE, platform.stored)
+        assertEquals(SCOPE, platform.stored?.accessPoint)
     }
 
     @Test
@@ -579,15 +674,25 @@ class ScopeLinkTest {
     }
 
     @Test
-    fun `an answer about a network the request has since replaced is ignored`() {
+    fun `a joined network whose hold request is refused is not probed`() {
+        platform.current = CurrentWifi(Net(7), "\"Suear-1b0b\"")
+        platform.failNextRequest = SecurityException("CHANGE_NETWORK_STATE")
+
+        link.connect()
+
+        assertTrue(platform.identifying.isEmpty())
+    }
+
+    @Test
+    fun `an exact request ending after the camera named another pair leaves that pair alone`() {
+        val link = linkKnowingScope(confirmed = false)
         link.connect()
         events().onAvailable(Net(1))
-        events().onLost(Net(1))
-        events().onAvailable(Net(2))
+        val other = ScopeAccessPoint("Suear-2c2c", "44:73:07:00:00:01")
+        platform.identified(Net(1), other)
 
-        platform.identified(Net(1), SCOPE)
+        events().onUnavailable()
 
-        assertEquals(LinkState.Connected(Net(2), null), link.state)
-        assertNull(platform.stored)
+        assertEquals(other, platform.stored?.accessPoint)
     }
 }
