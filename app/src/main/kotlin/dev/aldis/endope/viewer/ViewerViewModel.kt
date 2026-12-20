@@ -337,7 +337,6 @@ class ViewerViewModel(
             )
             val session = sessions.create(network, cameraAddressFor(cameraHostOverride), sessionScope)
             picture.value = Picture()
-            battery.value = null
             failuresBefore.value = pictures.failures.value
             try {
                 session.start()
@@ -390,8 +389,8 @@ class ViewerViewModel(
     private suspend fun keepLedAsSet(session: ViewerSession) {
         var sent: Boolean? = null
         combine(
-            session.state.map { it == SessionState.Streaming }.distinctUntilChanged(),
-            settingsStore.settings.map { it.lightOn }.distinctUntilChanged(),
+            session.state.map { it == SessionState.Streaming },
+            settingsStore.settings.map { it.lightOn },
         ) { streaming, lightOn -> lightOn.takeIf { streaming } }
             .collect { wanted ->
                 if (wanted == null || wanted == sent) return@collect
