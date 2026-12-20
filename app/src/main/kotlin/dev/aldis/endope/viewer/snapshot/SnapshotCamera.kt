@@ -47,16 +47,16 @@ internal class SnapshotCamera(private val taker: SnapshotTaker, private val scop
         _state.update { it.copy(failures = (it.failures - 1).coerceAtLeast(0)) }
     }
 
-    /** Whether [shoot] has an effect now, given whether a picture is up. */
-    fun enabled(hasPicture: Boolean): Boolean = shutterEnabled(hasPicture, _state.value.saving)
+    /** Whether [shoot] has an effect now, given whether a picture is up and whether the link is [live]. */
+    fun enabled(hasPicture: Boolean, live: Boolean): Boolean = shutterEnabled(hasPicture, _state.value.saving, live)
 
     /**
      * Saves [jpeg], the picture as received, shown turned by [rotationDegrees]. Returns false, doing nothing, when
-     * the shutter is not enabled (no picture, or the last one still being saved); the caller then skips the flash and
-     * the haptic tick.
+     * the shutter is not enabled (no picture, the last one still being saved, or the link not [live], so the picture
+     * may be stale); the caller then skips the flash and the haptic tick.
      */
-    fun shoot(jpeg: ByteArray?, settings: ViewerSettings, rotationDegrees: Float): Boolean {
-        if (!enabled(hasPicture = jpeg != null)) return false
+    fun shoot(jpeg: ByteArray?, settings: ViewerSettings, rotationDegrees: Float, live: Boolean): Boolean {
+        if (!enabled(hasPicture = jpeg != null, live = live)) return false
         _state.update { it.copy(saving = true, shots = it.shots + 1) }
         scope.launch {
             val result = try {
