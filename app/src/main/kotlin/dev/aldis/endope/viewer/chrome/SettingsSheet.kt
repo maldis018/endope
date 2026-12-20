@@ -1,0 +1,151 @@
+package dev.aldis.endope.viewer.chrome
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.dp
+import dev.aldis.endope.R
+import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.viewer.formatFps
+
+/**
+ * The settings bottom sheet. Every change goes out through [onChange] as a function from the old settings to the new, so
+ * two quick taps never overwrite each other. The debug section starts collapsed.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsSheet(
+    settings: ViewerSettings,
+    debug: DebugInfo,
+    onChange: ((ViewerSettings) -> ViewerSettings) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(stringResource(R.string.settings_title), style = MaterialTheme.typography.titleLarge)
+            SwitchRow(
+                title = stringResource(R.string.settings_auto_rotate),
+                detail = stringResource(R.string.settings_auto_rotate_detail),
+                checked = settings.autoRotate,
+                onCheckedChange = { on -> onChange { it.copy(autoRotate = on) } },
+            )
+            SwitchRow(
+                title = stringResource(R.string.settings_circular_mask),
+                detail = stringResource(R.string.settings_circular_mask_detail),
+                checked = settings.circularMask,
+                onCheckedChange = { on -> onChange { it.copy(circularMask = on) } },
+            )
+            SwitchRow(
+                title = stringResource(R.string.settings_flip_rotation),
+                detail = stringResource(R.string.settings_flip_rotation_detail),
+                checked = settings.flipRotation,
+                onCheckedChange = { on -> onChange { it.copy(flipRotation = on) } },
+            )
+            SwitchRow(
+                title = stringResource(R.string.settings_keep_screen_on),
+                detail = stringResource(R.string.settings_keep_screen_on_detail),
+                checked = settings.keepScreenOn,
+                onCheckedChange = { on -> onChange { it.copy(keepScreenOn = on) } },
+            )
+            SwitchRow(
+                title = stringResource(R.string.settings_light),
+                detail = stringResource(R.string.settings_light_detail),
+                checked = settings.lightOn,
+                onCheckedChange = { on -> onChange { it.copy(lightOn = on) } },
+            )
+            OutlinedButton(onClick = { onChange(::resetCalibration) }) {
+                Text(stringResource(R.string.settings_reset_calibration))
+            }
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            DebugSection(debug)
+            HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            Text(stringResource(R.string.settings_about), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(R.string.settings_about_version, debug.version))
+        }
+    }
+}
+
+@Composable
+private fun SwitchRow(title: String, detail: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun DebugSection(debug: DebugInfo) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    Text(
+        text = stringResource(R.string.settings_debug),
+        style = MaterialTheme.typography.titleMedium,
+        modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 8.dp),
+    )
+    if (expanded) {
+        Text(stringResource(R.string.settings_debug_fps, formatFps(debug.framesPerSecond)))
+        Text(stringResource(R.string.settings_debug_dropped, debug.framesDropped))
+        Text(stringResource(R.string.settings_debug_accel, formatAccel(debug.accel)))
+        Text(
+            stringResource(
+                R.string.settings_debug_ssid,
+                debug.ssid ?: stringResource(R.string.settings_debug_ssid_unknown),
+            ),
+        )
+    }
+}
+
+/** The app's version name from the package info, or null if the system has none. */
+fun appVersionName(context: Context): String? = try {
+    val manager = context.packageManager
+    val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        manager.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
+    } else {
+        @Suppress("DEPRECATION")
+        manager.getPackageInfo(context.packageName, 0)
+    }
+    info.versionName
+} catch (_: PackageManager.NameNotFoundException) {
+    null
+}
