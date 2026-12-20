@@ -90,8 +90,9 @@ class WifiConnector(context: Context) {
      * has is forgotten. When a Connected network is lost and its pair was approved, it is asked for again the same way
      * at once, so the state goes from Lost back to Connected on its own when the scope returns. While that reconnect
      * waits, Wi-Fi turned off shows Unavailable(WifiOff) and Wi-Fi turned back on returns to Lost with a fresh request
-     * (Android stops acting on the old one). The request is also registered afresh every 30 s while Lost, and after
-     * ten minutes the reconnect gives up with Unavailable(NotFound).
+     * (Android stops acting on the old one). The request is also registered afresh every 30 s while Lost; after about
+     * ten and a half minutes of continuous Lost (a window that starts over when Wi-Fi comes back) the reconnect gives
+     * up with Unavailable(NotFound).
      * Android only accepts that request while the app is in the foreground; in the background it ends with
      * Unavailable(NotFound) and the next connect() starts over.
      */
@@ -239,7 +240,11 @@ class WifiConnector(context: Context) {
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
 
-        private fun register(request: NetworkRequest, events: LinkEvents<Network>, giveUpAfter: Duration?): Registration {
+        private fun register(
+            request: NetworkRequest,
+            events: LinkEvents<Network>,
+            giveUpAfter: Duration?,
+        ): Registration {
             val callback = Callback.create(events)
             if (giveUpAfter == null) {
                 connectivity.requestNetwork(request, callback, mainHandler)
@@ -268,7 +273,8 @@ class WifiConnector(context: Context) {
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
             // WifiInfo is a TransportInfo from API 31; before that the cast gives null and the SSID stays unknown.
-            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) capabilities.transportInfo as? WifiInfo else null
+            val info =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) capabilities.transportInfo as? WifiInfo else null
             events.onSsid(network, info?.ssid)
         }
 

@@ -58,7 +58,12 @@ internal val EXACT_CONNECT_TIMEOUT: Duration = 20.seconds
  */
 internal val REARM_EVERY: Duration = 30.seconds
 
-/** How many times [REARM_EVERY] runs before the reconnect gives up with Unavailable(NotFound): ten minutes. */
+/**
+ * How many times the reconnect is registered afresh on [REARM_EVERY] before it gives up with Unavailable(NotFound):
+ * the give-up comes at the next tick, after 21 intervals (about ten and a half minutes) of continuous Lost. Time in
+ * Unavailable(WifiOff) does not count, and the budget starts over when Wi-Fi comes back, on purpose: the user just
+ * turned Wi-Fi on, so a fresh window is what they expect, and flapping Wi-Fi is the user's doing, not a loop.
+ */
 internal const val MAX_REARMS = 20
 
 private val WIFI_OFF = LinkState.Unavailable(ScopeNetwork.Reason.WifiOff)
@@ -284,7 +289,8 @@ internal class ScopeLink<N : Any>(
         val scope = known?.takeIf { it.approved } ?: return
         if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty()) return
         cancelAttempt()
-        val next = Attempt(joinedNetwork = null, exact = scope.accessPoint, reconnecting = true, rearmsLeft = rearmsLeft)
+        val next =
+            Attempt(joinedNetwork = null, exact = scope.accessPoint, reconnecting = true, rearmsLeft = rearmsLeft)
         attempt = next
         try {
             next.registration = platform.requestScope(next, scope.accessPoint, giveUpAfter = null)
@@ -309,9 +315,6 @@ internal class ScopeLink<N : Any>(
     ) : LinkEvents<N> {
         var registration: Registration? = null
         var timer: Registration? = null
-
-        /** Wi-Fi went off while this reconnect was pending, so Wi-Fi coming back must register it afresh. */
-        private var wifiWasOff = false
 
         override fun onAvailable(network: N) = whenLive {
             if (joinedNetwork != null && network != joinedNetwork) return@whenLive
@@ -347,16 +350,15 @@ internal class ScopeLink<N : Any>(
                     state = WIFI_OFF
                 }
                 // A pending reconnect keeps its place and starts afresh once Wi-Fi is back.
-                reconnecting && state == LinkState.Lost -> {
-                    wifiWasOff = true
-                    state = WIFI_OFF
-                }
+                reconnecting && state == LinkState.Lost -> state = WIFI_OFF
             }
         }
 
         override fun onWifiEnabled() = whenLive {
             // Android keeps the old request registered after Wi-Fi comes back but never acts on it again.
-            if (wifiWasOff) {
+            // A live reconnect in WifiOff means Wi-Fi went off while it waited, whether the broadcast or the request's
+            // onUnavailable said so first. The sticky report right after registering comes while Lost, and is ignored.
+            if (reconnecting && state == WIFI_OFF) {
                 // Cancelled first, so a reconnect skipped for a missing permission leaves connect() free to start over.
                 cancelAttempt()
                 state = LinkState.Lost
