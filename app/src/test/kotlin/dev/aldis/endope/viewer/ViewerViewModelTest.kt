@@ -83,9 +83,12 @@ private class FakeSession : ViewerSession {
 
 private class FakeSessions : SessionFactory {
     val created = mutableListOf<FakeSession>()
+    val networks = mutableListOf<Network>()
 
-    override fun create(network: Network, address: CameraAddress, scope: CoroutineScope): ViewerSession =
-        FakeSession().also { created += it }
+    override fun create(network: Network, address: CameraAddress, scope: CoroutineScope): ViewerSession {
+        networks += network
+        return FakeSession().also { created += it }
+    }
 }
 
 private object NoPictures : PictureSource {
@@ -205,6 +208,32 @@ class ViewerViewModelTest {
 
         assertEquals(2, sessions.created.size)
         assertEquals(1, sessions.created[0].stops)
+    }
+
+    @Test
+    fun `every reconnect after a lost network closes the old session and starts one on the new network`() = runTest {
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertEquals(1, sessions.created[0].stops, "the old session is closed as soon as the network is gone")
+
+        val second = FakeNetwork(2)
+        connection.state.value = ScopeNetwork.Connected(second, "Suear-1234")
+        runCurrent()
+        assertEquals(listOf<Network>(NET, second), sessions.networks)
+        assertEquals(1, sessions.created[1].starts)
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        val third = FakeNetwork(3)
+        connection.state.value = ScopeNetwork.Connected(third, "Suear-1234")
+        runCurrent()
+        assertEquals(listOf<Network>(NET, second, third), sessions.networks)
+        assertEquals(1, sessions.created[1].stops)
     }
 
     @Test
