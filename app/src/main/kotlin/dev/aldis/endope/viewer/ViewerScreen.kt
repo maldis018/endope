@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -42,6 +43,7 @@ import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.viewer.chrome.DebugInfo
+import dev.aldis.endope.viewer.chrome.SIDE_RAIL_WIDTH_DP
 import dev.aldis.endope.viewer.chrome.SettingsSheet
 import dev.aldis.endope.viewer.chrome.StatusChip
 import dev.aldis.endope.viewer.chrome.ViewerLayout
@@ -68,6 +70,9 @@ import kotlinx.coroutines.launch
  * bar's button, a chip while the link is being won back (the last picture stays up, dimmed), a one-time low-battery
  * snackbar, the screen held on while streaming, and at the bottom the shutter (see [SnapshotViewModel]) with the
  * thumbnail of the last picture and the auto-rotate toggle.
+ *
+ * In an area wide enough to leave room beside the picture ([viewerLayoutFor] returns [ViewerLayout.SideRails]) the bar
+ * becomes a column on the left and the shutter controls a column on the right, so neither covers the picture.
  *
  * @param onSettingsChange applies a change to the stored viewer settings, from the sheet, from the auto-rotate toggle
  * and from a long-press calibration (which stores the new upright offset)
@@ -172,7 +177,7 @@ fun ViewerScreen(
             Text(text = readoutText(state), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
             if (!rails) controls(Modifier.padding(bottom = 16.dp))
         }
-        if (rails) controls(Modifier.align(Alignment.CenterEnd).padding(end = 12.dp))
+        if (rails) controls(Modifier.align(Alignment.CenterEnd).width(SIDE_RAIL_WIDTH_DP.dp))
     }
 
     if (showSettings) {

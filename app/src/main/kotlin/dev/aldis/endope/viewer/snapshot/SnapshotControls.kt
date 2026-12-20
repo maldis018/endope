@@ -51,6 +51,9 @@ private const val DISABLED_ALPHA = 0.4f
 private const val TOGGLE_OFF_ALPHA = 0.5f
 private const val TAG = "SnapshotControls"
 
+/** The shutter's diameter in dp, the widest control; the landscape rail is sized from it. */
+internal const val SHUTTER_SIZE_DP = 76f
+
 /**
  * The shutter with the thumbnail of the last picture before it and the auto-rotate toggle after it: left to right, or
  * top to bottom when [vertical] (the landscape layout puts the column down the right side).
@@ -114,7 +117,7 @@ private fun Shutter(enabled: Boolean, onClick: () -> Unit) {
     val description = stringResource(R.string.snapshot_shutter)
     Box(
         modifier = Modifier
-            .size(76.dp)
+            .size(SHUTTER_SIZE_DP.dp)
             .alpha(if (enabled) 1f else DISABLED_ALPHA)
             .clip(CircleShape)
             .border(4.dp, Color.White, CircleShape)
