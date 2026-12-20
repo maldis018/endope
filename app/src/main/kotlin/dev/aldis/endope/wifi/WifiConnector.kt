@@ -1,0 +1,128 @@
+package dev.aldis.endope.wifi
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PatternMatcher
+import androidx.annotation.RequiresApi
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Finds or joins the scope's open Wi-Fi network and holds it while in use, with mobile data left on for everything
+ * else. Traffic reaches the scope only through sockets from [scopeSocketFactory] on the [ScopeNetwork.Connected]
+ * network; the process default network is never changed.
+ *
+ * Callbacks run on the main thread. All members are safe to call from any thread.
+ */
+class WifiConnector(context: Context) {
+    private val appContext = context.applicationContext
+    private val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
+    private val wifi = appContext.getSystemService(WifiManager::class.java)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val _state = MutableStateFlow<ScopeNetwork>(ScopeNetwork.Idle)
+    val state: StateFlow<ScopeNetwork> = _state.asStateFlow()
+
+    private val link = ScopeLink(AndroidWifiPlatform(), Build.VERSION.SDK_INT) { _state.value = it.toScopeNetwork() }
+
+    /**
+     * Runtime permissions still needed before [connect] can request a network; empty when none (already on a `Suear-`
+     * network, or already granted). API 33 and up: NEARBY_WIFI_DEVICES. API 29 to 32: ACCESS_FINE_LOCATION, asked
+     * together with ACCESS_COARSE_LOCATION on 31 and 32 as Android requires.
+     */
+    fun missingPermissions(): List<String> = link.missingPermissions()
+
+    /**
+     * Uses the current Wi-Fi network if its SSID starts with `Suear-`; otherwise requests one with
+     * WifiNetworkSpecifier (SSID prefix `Suear-`, open network, no internet capability required). A no-op while
+     * Searching or Connected. The SSID is only readable with location access, so on API 33 and up this always takes
+     * the specifier path.
+     */
+    fun connect() = link.connect()
+
+    /** Unregisters callbacks and releases any requested network; state goes to Idle. Safe to call twice. */
+    fun release() = link.release()
+
+    private inner class AndroidWifiPlatform : WifiPlatform<Network> {
+        // Both replacements (a NetworkCallback with FLAG_INCLUDE_LOCATION_INFO) are asynchronous and need the same
+        // location permission to see the SSID, so they would show nothing more; missingPermissions() must answer now.
+        @Suppress("DEPRECATION")
+        override fun currentWifi(): CurrentWifi<Network>? {
+            val network = connectivity.allNetworks.firstOrNull {
+                connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            } ?: return null
+            return CurrentWifi(network, wifi.connectionInfo?.ssid)
+        }
+
+        override fun isWifiEnabled(): Boolean = wifi.isWifiEnabled
+
+        override fun isGranted(permission: String): Boolean =
+            ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
+
+        override fun requestScope(events: LinkEvents<Network>): Registration {
+            val specifier = WifiNetworkSpecifier.Builder()
+                .setSsidPattern(PatternMatcher(SCOPE_SSID_PREFIX, PatternMatcher.PATTERN_PREFIX))
+                .build()
+            return register(wifiRequest().setNetworkSpecifier(specifier).build(), events)
+        }
+
+        override fun holdWifi(events: LinkEvents<Network>): Registration = register(wifiRequest().build(), events)
+
+        private fun wifiRequest() = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+
+        private fun register(request: NetworkRequest, events: LinkEvents<Network>): Registration {
+            val callback = Callback.create(events)
+            connectivity.requestNetwork(request, callback, mainHandler)
+            return Registration { connectivity.unregisterNetworkCallback(callback) }
+        }
+    }
+
+    /** Passes callbacks on to [events]. */
+    private class Callback : ConnectivityManager.NetworkCallback {
+        private val events: LinkEvents<Network>
+
+        constructor(events: LinkEvents<Network>) : super() {
+            this.events = events
+        }
+
+        /** Asks for location info, so the SSID shows in capability updates when the app may read it. */
+        @RequiresApi(Build.VERSION_CODES.S)
+        constructor(events: LinkEvents<Network>, flags: Int) : super(flags) {
+            this.events = events
+        }
+
+        override fun onAvailable(network: Network) = events.onAvailable(network)
+
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            // WifiInfo is a TransportInfo from API 31; before that the cast gives null and the SSID stays unknown.
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) capabilities.transportInfo as? WifiInfo else null
+            events.onSsid(network, info?.ssid)
+        }
+
+        override fun onLost(network: Network) = events.onLost(network)
+
+        override fun onUnavailable() = events.onUnavailable()
+
+        companion object {
+            fun create(events: LinkEvents<Network>): Callback = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Callback(events, FLAG_INCLUDE_LOCATION_INFO)
+            } else {
+                Callback(events)
+            }
+        }
+    }
+}
