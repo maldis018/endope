@@ -86,7 +86,9 @@ internal fun isDevinfoReply(data: ByteArray, length: Int, seq: Int): Boolean {
 /**
  * The scope's access point as its device info reply describes it, or null when the reply doesn't say. The payload
  * holds the SSID inside a string like `BK7231U-XRH-Suear-1b0b` and a MAC at payload offset 0x71 (docs/protocol.md
- * "Observed"). Whether that MAC is the access point's BSSID is checked on the device; see the layer report.
+ * "Observed"). On the one scope tested (Suear-1b0b, 2026-12-19) that MAC was the access point's BSSID: Android's
+ * Wi-Fi records for the network carried the same 44:73:07:27:a1:9f. Other units may differ, which [ScopeLink] allows
+ * for: a pair whose exact request never connects is forgotten.
  */
 internal fun accessPointOf(reply: ByteArray): ScopeAccessPoint? {
     val payload = reply.copyOfRange(minOf(COMMAND_HEADER_SIZE, reply.size), reply.size)

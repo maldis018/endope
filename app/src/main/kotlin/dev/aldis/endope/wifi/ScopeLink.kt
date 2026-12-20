@@ -78,35 +78,58 @@ internal interface WifiPlatform<N> {
      */
     fun identify(network: N, onIdentified: (ScopeAccessPoint) -> Unit)
 
-    /** The access point remembered by [saveKnownScope], across app restarts, or null. */
-    fun loadKnownScope(): ScopeAccessPoint?
+    /** The scope remembered by [saveKnownScope], across app restarts, or null. */
+    fun loadKnownScope(): KnownScope?
 
-    fun saveKnownScope(accessPoint: ScopeAccessPoint?)
+    fun saveKnownScope(scope: KnownScope?)
 }
+
+/**
+ * A scope's access point as [ScopeLink] remembers it.
+ *
+ * @property approved learned on a connection made through this app's own specifier request, so the user approved the
+ *   access point for this app (or Android bypassed the dialog because it already was). A pair learned from a network
+ *   joined in Settings is not; an exact request for it still shows a one-network dialog the first time.
+ * @property confirmed an exact request for this pair connected, so the devinfo MAC is this access point's BSSID.
+ */
+internal data class KnownScope(val accessPoint: ScopeAccessPoint, val approved: Boolean, val confirmed: Boolean)
 
 /**
  * The connect and release rules of [WifiConnector], free of Android classes.
  *
  * At most one request is registered at a time, and only the live one ([attempt]) may change the state: callbacks of a
  * request that was released or replaced are ignored, since Android delivers them asynchronously and may still deliver
- * one after unregistering. Every member is safe to call from any thread; [onChange] runs under the lock.
+ * one after unregistering. Every member is safe to call from any thread; [onChange] and [log] run under the lock.
  *
  * Reconnecting without a tap: Android skips the dialog for an open network only when the request names its exact SSID
  * and BSSID and the user approved that access point for this app before (AOSP WifiNetworkFactory,
  * `isAccessPointApprovedInInternalApprovalList`). The app can't read either without location access, so once
- * connected it asks the camera ([WifiPlatform.identify]) and remembers the answer ([known]). A network lost while one
- * is remembered is asked for again by that exact pair right away, and connect() uses it too.
+ * connected it asks the camera ([WifiPlatform.identify]) and remembers the answer ([known]). A network lost while an
+ * approved pair is remembered is asked for again by that exact pair right away, and connect() uses the pair too.
+ *
+ * An exact connect() that ends without a network keeps a [KnownScope.confirmed] pair (the scope was just off) but lets
+ * the next connect() use the dialog once, so a different scope can still be joined. An unconfirmed pair is forgotten
+ * instead and not learned again until the app restarts, since its MAC may not be the BSSID; that keeps a wrong pair
+ * from costing 20 s on every connect. A reconnect after Lost that ends changes nothing about the pair: Android also
+ * ends it when the app is in the background (WifiNetworkFactory accepts specifier requests only from the foreground).
  */
 internal class ScopeLink<N : Any>(
     private val platform: WifiPlatform<N>,
     private val sdkInt: Int,
+    private val log: (message: String, error: Throwable) -> Unit = { _, _ -> },
     private val onChange: (LinkState<N>) -> Unit,
 ) {
     private val lock = Any()
     private var attempt: Attempt? = null
 
     /** The scope's access point once learned; read once at startup (a small preferences file). */
-    private var known: ScopeAccessPoint? = platform.loadKnownScope()
+    private var known: KnownScope? = platform.loadKnownScope()
+
+    /** A pair whose exact request failed before it ever connected; not learned again in this run. */
+    private var rejected: ScopeAccessPoint? = null
+
+    /** Set when an exact connect() for a confirmed pair found nothing: the next connect() uses the dialog once. */
+    private var dialogNext = false
 
     var state: LinkState<N> = LinkState.Idle
         get() = synchronized(lock) { field }
@@ -122,15 +145,21 @@ internal class ScopeLink<N : Any>(
         if (joinedScope() != null) emptyList() else missingSpecifierPermissions(sdkInt, platform::isGranted)
     }
 
-    /** See [WifiConnector.connect]. A no-op while Searching or Connected, so the live request is never doubled. */
+    /**
+     * See [WifiConnector.connect]. A no-op while Searching, Connected, or reconnecting after Lost, so the live request
+     * is never doubled and a pending exact reconnect (which has no time limit) is never cut short.
+     */
     fun connect(): Unit = synchronized(lock) {
         if (state == LinkState.Searching || state is LinkState.Connected) return
+        if (state == LinkState.Lost && attempt?.reconnecting == true) return
         cancelAttempt()
 
         val joined = joinedScope()
         if (joined != null) {
             val (network, name) = joined
-            start(Attempt(joinedNetwork = network), LinkState.Connected(network, name), platform::holdWifi)
+            val held = Attempt(joinedNetwork = network)
+            start(held, LinkState.Connected(network, name), platform::holdWifi)
+            if (attempt === held) held.identify(network)
             return
         }
         when {
@@ -138,7 +167,8 @@ internal class ScopeLink<N : Any>(
                 state = LinkState.Unavailable(ScopeNetwork.Reason.PermissionDenied)
             !platform.isWifiEnabled() -> state = LinkState.Unavailable(ScopeNetwork.Reason.WifiOff)
             else -> {
-                val exact = known
+                val exact = known?.accessPoint?.takeUnless { dialogNext }
+                dialogNext = false
                 val giveUpAfter = if (exact != null) EXACT_CONNECT_TIMEOUT else null
                 start(Attempt(joinedNetwork = null, exact = exact), LinkState.Searching) {
                     platform.requestScope(it, exact, giveUpAfter)
@@ -150,14 +180,15 @@ internal class ScopeLink<N : Any>(
     /**
      * Holds [network], which a probe found answering as the scope, as the already-joined path does, and returns true
      * once Connected. Already Connected: keeps that and returns true. Replaces any other request, including one that
-     * is Searching, since the device is on the scope's network after all.
+     * is Searching, since the device is on the scope's network after all. On false the state is what holding left:
+     * Idle or Unavailable(PermissionDenied).
      *
      * @param accessPoint the scope's access point when the probe reply named it; remembered for reconnecting.
      */
     fun adopt(network: N, accessPoint: ScopeAccessPoint?): Boolean = synchronized(lock) {
         if (state is LinkState.Connected) return true
         cancelAttempt()
-        if (accessPoint != null) remember(accessPoint)
+        if (accessPoint != null) learn(accessPoint, approved = false)
         start(Attempt(joinedNetwork = network), LinkState.Connected(network, accessPoint?.ssid), platform::holdWifi)
         state is LinkState.Connected
     }
@@ -175,10 +206,22 @@ internal class ScopeLink<N : Any>(
         return if (name != null && isScopeSsid(name)) wifi.network to name else null
     }
 
-    private fun remember(accessPoint: ScopeAccessPoint?) {
-        if (known == accessPoint) return
-        known = accessPoint
-        platform.saveKnownScope(accessPoint)
+    /** Remembers [accessPoint], keeping what is already known about it; a pair rejected in this run is skipped. */
+    private fun learn(accessPoint: ScopeAccessPoint, approved: Boolean) {
+        if (accessPoint == rejected) return
+        val current = known
+        val next = if (current?.accessPoint == accessPoint) {
+            current.copy(approved = current.approved || approved)
+        } else {
+            KnownScope(accessPoint, approved, confirmed = false)
+        }
+        store(next)
+    }
+
+    private fun store(next: KnownScope?) {
+        if (known == next) return
+        known = next
+        platform.saveKnownScope(next)
     }
 
     /**
@@ -207,32 +250,35 @@ internal class ScopeLink<N : Any>(
     }
 
     /**
-     * After the live network was lost, asks for the remembered access point again so Android reconnects on its own
-     * when the scope is back. The state stays Lost meanwhile. Skipped without a remembered access point, without the
-     * permission or with Wi-Fi off; then connect() starts over. A request that fails leaves the state Lost too, since
-     * this runs in a network callback where an exception would end the app.
+     * After the live network was lost, asks for the remembered, approved access point again so Android reconnects on
+     * its own when the scope is back. The state stays Lost meanwhile. Skipped for an unapproved pair (its request
+     * would pop up a dialog on its own), without the permission or with Wi-Fi off; then connect() starts over. A
+     * request that fails is logged and leaves the state Lost with no request, since this runs in a network callback
+     * where an exception would end the app.
      */
     private fun reconnect() {
-        val exact = known ?: return
+        val scope = known?.takeIf { it.approved } ?: return
         if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty() || !platform.isWifiEnabled()) return
         cancelAttempt()
+        val next = Attempt(joinedNetwork = null, exact = scope.accessPoint, reconnecting = true)
+        attempt = next
         try {
-            start(Attempt(joinedNetwork = null, exact = exact), LinkState.Lost) {
-                platform.requestScope(it, exact, giveUpAfter = null)
-            }
+            next.registration = platform.requestScope(next, scope.accessPoint, giveUpAfter = null)
         } catch (e: RuntimeException) {
-            state = LinkState.Lost
+            attempt = null
+            log("Could not ask for the lost scope network again", e)
         }
     }
 
     /**
      * One registered request. [joinedNetwork] is set when holding a network the device had already joined; then only
      * that network counts, since the plain Wi-Fi request could later be met by another Wi-Fi network. [exact] is set
-     * when the request asks for the remembered access point.
+     * when the request asks for the remembered access point, and [reconnecting] when it does so after a loss.
      */
     private inner class Attempt(
         private val joinedNetwork: N?,
         private val exact: ScopeAccessPoint? = null,
+        val reconnecting: Boolean = false,
     ) : LinkEvents<N> {
         var registration: Registration? = null
 
@@ -241,7 +287,9 @@ internal class ScopeLink<N : Any>(
             val current = state
             if (current is LinkState.Connected && current.network == network) return@whenLive
             state = LinkState.Connected(network, ssid = null)
-            platform.identify(network) { identified(network, it) }
+            // The exact pair just connected: the user approved it (or already had), and its MAC is the BSSID.
+            if (exact != null) store(KnownScope(exact, approved = true, confirmed = true))
+            identify(network)
         }
 
         override fun onSsid(network: N, reportedSsid: String?) = whenLive {
@@ -269,12 +317,27 @@ internal class ScopeLink<N : Any>(
         }
 
         override fun onUnavailable() = whenLive {
-            // An exact request that ends without a network (timed out, or the dialog was declined) may name the wrong
-            // access point; forget it so the next connect() asks for any scope with the dialog.
-            if (exact != null) remember(null)
-            if (state == LinkState.Searching || (exact != null && state == LinkState.Lost)) {
+            if (exact != null) exactFailed(exact)
+            if (state == LinkState.Searching || (reconnecting && state == LinkState.Lost)) {
                 val reason = if (platform.isWifiEnabled()) ScopeNetwork.Reason.NotFound else ScopeNetwork.Reason.WifiOff
                 state = LinkState.Unavailable(reason)
+            }
+        }
+
+        /** Asks the camera on [network] for its access point; must be called with this the live attempt. */
+        fun identify(network: N) = platform.identify(network) { identified(network, it) }
+
+        /** An exact request for [pair] ended without a network: see the class KDoc for what is kept. */
+        private fun exactFailed(pair: ScopeAccessPoint) {
+            // A reconnect also ends when the app is in the background, which says nothing about the pair.
+            if (reconnecting) return
+            val scope = known ?: return
+            if (scope.accessPoint != pair) return
+            if (scope.confirmed) {
+                dialogNext = true
+            } else {
+                rejected = pair
+                store(null)
             }
         }
 
@@ -282,7 +345,7 @@ internal class ScopeLink<N : Any>(
         private fun identified(network: N, accessPoint: ScopeAccessPoint) = whenLive {
             val current = state
             if (current is LinkState.Connected && current.network == network) {
-                remember(accessPoint)
+                learn(accessPoint, approved = joinedNetwork == null)
                 state = current.copy(ssid = accessPoint.ssid)
             }
         }
