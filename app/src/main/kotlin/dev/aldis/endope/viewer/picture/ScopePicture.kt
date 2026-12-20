@@ -49,6 +49,8 @@ private const val DIMMED_ALPHA = 0.4f
  * @param accel the accelerometer sample the shown [frame] carried, or null if it carried none
  * @param dimmed the picture is stale (the network is lost or the session is reconnecting): it stays up, dimmed
  * @param onCalibrated the user long-pressed to calibrate "this way up"; called with the offset to store
+ * @param onRotationChanged the angle in degrees the picture is turned by (clockwise, as drawn) changed; snapshots
+ * saved "as seen" are turned by the last one reported
  */
 @Composable
 fun ScopePicture(
@@ -58,12 +60,14 @@ fun ScopePicture(
     dimmed: Boolean,
     onCalibrated: (uprightOffsetDegrees: Double) -> Unit,
     modifier: Modifier = Modifier,
+    onRotationChanged: (degrees: Float) -> Unit = {},
 ) {
     val rotation = remember { PictureRotation() }
     var layerRotation by remember { mutableFloatStateOf(0f) }
     var transform by rememberSaveable(stateSaver = PictureTransformSaver) { mutableStateOf(PictureTransform()) }
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
     val currentOnCalibrated by rememberUpdatedState(onCalibrated)
+    val currentOnRotationChanged by rememberUpdatedState(onRotationChanged)
     val haptics = LocalHapticFeedback.current
 
     // The settings go in before the sample, so the first sample is read with the right offset and direction.
@@ -75,6 +79,8 @@ fun ScopePicture(
         rotation.onFrame(frameShown = frame != null, accel = accel)
         layerRotation = rotation.layerRotationDegrees
     }
+
+    LaunchedEffect(layerRotation) { currentOnRotationChanged(layerRotation) }
 
     val alpha by animateFloatAsState(if (dimmed) DIMMED_ALPHA else 1f, label = "pictureAlpha")
     val density = LocalDensity.current
