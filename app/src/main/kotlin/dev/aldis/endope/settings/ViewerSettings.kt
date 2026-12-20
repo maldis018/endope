@@ -10,7 +10,8 @@ package dev.aldis.endope.settings
  * @property flipRotation turn the correction the other way, for a scope whose sensor is mounted mirrored.
  * @property uprightOffsetDegrees the calibrated "this way up" offset, added to the measured roll.
  * @property keepScreenOn keep the screen on while the viewer is streaming.
- * @property lightOn the scope's LED, applied when a session starts and when the switch changes.
+ * @property lightOn the scope's LED, sent each time a session starts streaming (a scope that restarted has its LED at
+ *   full again) and when the switch changes.
  */
 data class ViewerSettings(
     val autoRotate: Boolean = true,

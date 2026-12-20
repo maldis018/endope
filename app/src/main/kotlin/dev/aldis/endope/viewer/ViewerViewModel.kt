@@ -94,7 +94,7 @@ private data class Picture(
  * foreground flag and the session follows, stopping with its sockets closed before the next one starts. A session
  * that fails is started again after a pause, except when a VPN is the cause, which waits for the user.
  *
- * The scope's LED follows [ViewerSettings.lightOn]: sent once when a session first streams, then on each change.
+ * The scope's LED follows [ViewerSettings.lightOn]: sent each time the session starts streaming, then on each change.
  * [updateSettings] goes through [settingsStore], and the UI state shows what the store holds.
  *
  * @param scope where all of this runs. Its failures must not crash the app, so give it an exception handler.
@@ -382,18 +382,19 @@ class ViewerViewModel(
     }
 
     /**
-     * Sends the LED setting to [session]: the stored value once the session first streams, then each change, and
-     * never the value the scope already has. A change made while the session is not streaming waits for it to stream
-     * again. A failure is logged and the next change or the next streaming moment tries again; it never ends the session.
+     * Sends the LED setting to [session] on every entry into Streaming, including a return to it from Reconnecting or
+     * Failed (a scope that restarted has its LED at full again), and on every change of the setting while streaming.
+     * It does not repeat a value while the session stays Streaming. A change made while the session is not streaming
+     * waits for the next entry into Streaming. A failure is logged and never ends the session; the next change or
+     * entry into Streaming tries again.
      */
     private suspend fun keepLedAsSet(session: ViewerSession) {
-        var sent: Boolean? = null
         combine(
             session.state.map { it == SessionState.Streaming },
-            settingsStore.settings.map { it.lightOn },
+            settingsStore.settings.map { it.lightOn }.distinctUntilChanged(),
         ) { streaming, lightOn -> lightOn.takeIf { streaming } }
             .collect { wanted ->
-                if (wanted == null || wanted == sent) return@collect
+                if (wanted == null) return@collect
                 val acknowledged = try {
                     session.setLed(wanted)
                 } catch (e: CancellationException) {
@@ -402,7 +403,7 @@ class ViewerViewModel(
                     log("Setting the scope's LED failed", e)
                     return@collect
                 }
-                if (acknowledged) sent = wanted else log("The scope did not acknowledge the LED setting", null)
+                if (!acknowledged) log("The scope did not acknowledge the LED setting", null)
             }
     }
 

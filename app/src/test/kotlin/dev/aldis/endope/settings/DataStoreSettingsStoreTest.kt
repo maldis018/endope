@@ -4,6 +4,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.File
@@ -14,18 +15,34 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
-/** A DataStore whose reads fail with [failure] before they deliver anything. */
-private class FailingDataStore(private val failure: Throwable) : DataStore<Preferences> {
-    override val data: Flow<Preferences> = flow { throw failure }
+/** A DataStore whose first [failures] reads fail with [failure] before they deliver anything; later ones deliver [stored]. */
+private class FailingDataStore(
+    private val failure: Throwable,
+    private var failures: Int = Int.MAX_VALUE,
+    private val stored: Preferences = emptyPreferences(),
+) : DataStore<Preferences> {
+    override val data: Flow<Preferences> = flow {
+        if (failures > 0) {
+            failures--
+            throw failure
+        }
+        emit(stored)
+    }
 
     override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences =
         throw UnsupportedOperationException()
@@ -39,8 +56,17 @@ class DataStoreSettingsStoreTest {
 
     @AfterTest
     fun cleanUp() {
-        scopes.forEach { it.cancel() }
+        closeStores()
         directory.deleteRecursively()
+    }
+
+    /**
+     * Ends every store's scope and waits until its coroutines are done. DataStore frees a file for the next instance
+     * only once the scope that owns it has completed, so cancelling without waiting would race the next store.
+     */
+    private fun closeStores() = runBlocking {
+        scopes.forEach { it.coroutineContext[Job]!!.cancelAndJoin() }
+        scopes.clear()
     }
 
     private fun newStore(): DataStoreSettingsStore {
@@ -68,8 +94,7 @@ class DataStoreSettingsStoreTest {
         val first = newStore()
         first.update { changed }
         assertEquals(changed, first.settings.first())
-        scopes.forEach { it.cancel() }
-        scopes.clear()
+        closeStores()
 
         assertEquals(changed, newStore().settings.first())
     }
@@ -98,19 +123,27 @@ class DataStoreSettingsStoreTest {
 
     @Test
     fun `a read that fails with an IOException gives the defaults and is logged`() = runBlocking {
-        val store = DataStoreSettingsStore(FailingDataStore(IOException("disk gone"))) { message, _ ->
-            logged += message
-        }
+        val store = DataStoreSettingsStore(FailingDataStore(IOException("disk gone")), { message, _ -> logged += message })
 
         assertEquals(ViewerSettings(), store.settings.first())
         assertTrue("Reading the settings failed, using the defaults" in logged, "$logged")
     }
 
     @Test
+    fun `after a failed read the settings follow the store again once it can be read`() = runBlocking {
+        val stored = mutablePreferencesOf().also { it.putViewerSettings(ViewerSettings(lightOn = false)) }
+        val dataStore = FailingDataStore(IOException("disk gone"), failures = 1, stored = stored)
+        val store = DataStoreSettingsStore(dataStore, { message, _ -> logged += message }, retryReadAfter = 1.milliseconds)
+
+        val emitted = withTimeout(10.seconds) { store.settings.take(2).toList() }
+
+        assertEquals(listOf(ViewerSettings(), ViewerSettings(lightOn = false)), emitted)
+        assertEquals(1, logged.size, "$logged")
+    }
+
+    @Test
     fun `a read that fails for any other reason is not hidden`() {
-        val store = DataStoreSettingsStore(FailingDataStore(IllegalStateException("bug"))) { message, _ ->
-            logged += message
-        }
+        val store = DataStoreSettingsStore(FailingDataStore(IllegalStateException("bug")), { message, _ -> logged += message })
 
         assertFailsWith<IllegalStateException> { runBlocking { store.settings.first() } }
     }
