@@ -106,5 +106,10 @@ internal fun accessPointOf(reply: ByteArray): ScopeAccessPoint? {
 private const val MAC_OFFSET = 0x71
 private const val MAC_SIZE = 6
 
+/** True for a MAC address written as [accessPointOf] writes it: six two-digit hex groups joined by colons. */
+internal fun isMacAddress(text: String): Boolean = MAC_TEXT.matches(text)
+
+private val MAC_TEXT = Regex("[0-9a-f]{2}(:[0-9a-f]{2}){5}")
+
 /** One scope's access point: its exact SSID and BSSID (lower-case, colon separated), for a request without a dialog. */
 internal data class ScopeAccessPoint(val ssid: String, val bssid: String)

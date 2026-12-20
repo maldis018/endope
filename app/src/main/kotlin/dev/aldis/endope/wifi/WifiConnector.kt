@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.MacAddress
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
@@ -21,14 +22,26 @@ import android.system.OsConstants
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import dev.aldis.endope.protocol.CameraAddress
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 private const val TAG = "WifiConnector"
+private const val PREFS = "wifi_connector"
+private const val KEY_SSID = "scope_ssid"
+private const val KEY_BSSID = "scope_bssid"
+
+/** How long the camera gets to name its access point after connecting; the session's own devinfo runs alongside. */
+private val IDENTIFY_TIMEOUT = 1.seconds
 
 /**
  * Finds or joins the scope's open Wi-Fi network and holds it while in use, with mobile data left on for everything
@@ -42,6 +55,8 @@ class WifiConnector(context: Context) {
     private val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
     private val wifi = appContext.getSystemService(WifiManager::class.java)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private val background = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _state = MutableStateFlow<ScopeNetwork>(ScopeNetwork.Idle)
     val state: StateFlow<ScopeNetwork> = _state.asStateFlow()
@@ -61,6 +76,12 @@ class WifiConnector(context: Context) {
      * WifiNetworkSpecifier (SSID prefix `Suear-`, open network, no internet capability required). A no-op while
      * Searching or Connected. The SSID is only readable with location access, so on API 33 and up this always takes
      * the specifier path.
+     *
+     * Once the camera has named its access point on a connection (devinfo carries the SSID and BSSID), that pair is
+     * remembered across restarts and asked for by exact SSID and BSSID instead, which Android connects to without a
+     * dialog after the user approved it once. That request gives up after 20 s (Unavailable(NotFound)) and the pair
+     * is forgotten, so the next connect() shows the dialog again. A Connected network that is lost is asked for again
+     * the same way at once, so the state goes from Lost back to Connected on its own when the scope returns.
      */
     fun connect() = link.connect()
 
@@ -81,7 +102,7 @@ class WifiConnector(context: Context) {
         val network = platform.currentWifi()?.network ?: return false
         val reply = devinfoProbe(network.scopeSocketFactory(), address, timeout) ?: return false
         return try {
-            link.adopt(network, accessPointOf(reply)?.ssid)
+            link.adopt(network, accessPointOf(reply))
         } catch (e: RuntimeException) {
             Log.w(TAG, "Could not hold the scope's network after it answered", e)
             false
@@ -115,11 +136,19 @@ class WifiConnector(context: Context) {
         override fun isGranted(permission: String): Boolean =
             ContextCompat.checkSelfPermission(appContext, permission) == PackageManager.PERMISSION_GRANTED
 
-        override fun requestScope(events: LinkEvents<Network>): Registration {
-            val specifier = WifiNetworkSpecifier.Builder()
-                .setSsidPattern(PatternMatcher(SCOPE_SSID_PREFIX, PatternMatcher.PATTERN_PREFIX))
-                .build()
-            val request = register(wifiRequest().setNetworkSpecifier(specifier).build(), events)
+        override fun requestScope(
+            events: LinkEvents<Network>,
+            exact: ScopeAccessPoint?,
+            giveUpAfter: Duration?,
+        ): Registration {
+            val builder = WifiNetworkSpecifier.Builder()
+            if (exact != null) {
+                // Exact SSID and BSSID: the only form Android connects to without a dialog once approved.
+                builder.setSsid(exact.ssid).setBssid(MacAddress.fromString(exact.bssid))
+            } else {
+                builder.setSsidPattern(PatternMatcher(SCOPE_SSID_PREFIX, PatternMatcher.PATTERN_PREFIX))
+            }
+            val request = register(wifiRequest().setNetworkSpecifier(builder.build()).build(), events, giveUpAfter)
             val watcher = object : BroadcastReceiver() {
                 override fun onReceive(context: Context, intent: Intent) {
                     val wifiState = intent.getIntExtra(WifiManager.EXTRA_WIFI_STATE, WifiManager.WIFI_STATE_UNKNOWN)
@@ -148,15 +177,43 @@ class WifiConnector(context: Context) {
             }
         }
 
-        override fun holdWifi(events: LinkEvents<Network>): Registration = register(wifiRequest().build(), events)
+        override fun holdWifi(events: LinkEvents<Network>): Registration = register(wifiRequest().build(), events, null)
+
+        override fun identify(network: Network, onIdentified: (ScopeAccessPoint) -> Unit) {
+            background.launch {
+                val reply = devinfoProbe(network.scopeSocketFactory(), CameraAddress(), IDENTIFY_TIMEOUT)
+                reply?.let(::accessPointOf)?.let(onIdentified)
+            }
+        }
+
+        override fun loadKnownScope(): ScopeAccessPoint? {
+            val ssid = prefs.getString(KEY_SSID, null) ?: return null
+            val bssid = prefs.getString(KEY_BSSID, null) ?: return null
+            // A value MacAddress can't parse would make every exact request throw; treat it as nothing remembered.
+            return if (isScopeSsid(ssid) && isMacAddress(bssid)) ScopeAccessPoint(ssid, bssid) else null
+        }
+
+        override fun saveKnownScope(accessPoint: ScopeAccessPoint?) {
+            prefs.edit {
+                if (accessPoint == null) {
+                    remove(KEY_SSID).remove(KEY_BSSID)
+                } else {
+                    putString(KEY_SSID, accessPoint.ssid).putString(KEY_BSSID, accessPoint.bssid)
+                }
+            }
+        }
 
         private fun wifiRequest() = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
 
-        private fun register(request: NetworkRequest, events: LinkEvents<Network>): Registration {
+        private fun register(request: NetworkRequest, events: LinkEvents<Network>, giveUpAfter: Duration?): Registration {
             val callback = Callback.create(events)
-            connectivity.requestNetwork(request, callback, mainHandler)
+            if (giveUpAfter == null) {
+                connectivity.requestNetwork(request, callback, mainHandler)
+            } else {
+                connectivity.requestNetwork(request, callback, mainHandler, giveUpAfter.inWholeMilliseconds.toInt())
+            }
             return Registration { connectivity.unregisterNetworkCallback(callback) }
         }
     }

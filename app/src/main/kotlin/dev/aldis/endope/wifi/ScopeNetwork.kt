@@ -11,18 +11,23 @@ sealed interface ScopeNetwork {
     data object Searching : ScopeNetwork
 
     /**
-     * On the scope's network. [ssid] is the network name, or null when the app could not learn it. Android shows the
-     * name only to apps with location access, so: after a probe ([WifiConnector.useCurrentWifiIfScope]) it is the name
-     * the camera's devinfo reply gives, on any API level; on the already-joined path (API 29 to 32, location granted)
-     * it is the joined network's; on the dialog path it is filled in from capability updates only on API 31 and 32
-     * with location granted, and stays null on API 29 and 30 and on 33 and up.
+     * On the scope's network. [ssid] is the network name, or null until the app learns it. Android shows the name only
+     * to apps with location access, so the app mostly asks the camera, whose devinfo reply names it: after a probe
+     * ([WifiConnector.useCurrentWifiIfScope]) the name is there at once; on the dialog path it starts null and is
+     * filled in when the camera answers, shortly after connecting (on API 31 and 32 with location granted it may come
+     * first from capability updates). On the already-joined path (API 29 to 32, location granted) it is the joined
+     * network's name.
      */
     data class Connected(val network: Network, val ssid: String?) : ScopeNetwork
 
     /** The request failed, was declined, or a permission is missing. */
     data class Unavailable(val reason: Reason) : ScopeNetwork
 
-    /** Was Connected, and the network went away. The request stays registered until [WifiConnector.release]. */
+    /**
+     * Was Connected, and the network went away. A request stays registered until [WifiConnector.release]; when the
+     * scope's access point is known it asks for that one again, so the state returns to Connected (with a new
+     * network) without a tap once the scope is back.
+     */
     data object Lost : ScopeNetwork
 
     enum class Reason {

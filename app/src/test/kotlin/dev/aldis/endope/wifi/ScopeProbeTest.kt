@@ -15,11 +15,13 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 
-private val LOOPBACK = InetAddress.getLoopbackAddress()
+private const val HOST = "127.0.0.1"
+private val LOOPBACK = InetAddress.getByName(HOST)
 private const val SEQ = 0x1234
 
 /** A devinfo reply payload laid out as the real scope's (docs/protocol.md "Observed"), with its MAC at 0x71. */
@@ -37,7 +39,7 @@ private fun devinfoReply(seq: Int = SEQ, cmd: Int = Cmd.DEVINFO, payload: ByteAr
 /** A fake camera info port on loopback that answers each request with [replies] for that request's bytes. */
 private class FakeInfoPort(private val replies: (request: ByteArray) -> List<ByteArray>) : AutoCloseable {
     private val socket = DatagramSocket(InetSocketAddress(LOOPBACK, 0))
-    val address = CameraAddress(host = LOOPBACK.hostAddress, infoPort = socket.localPort)
+    val address = CameraAddress(host = HOST, infoPort = socket.localPort)
     @Volatile var requests = 0
 
     private val worker = thread(isDaemon = true) {
@@ -121,7 +123,7 @@ class ScopeProbeTest {
 
     @Test
     fun `a socket that can't be made gives no answer instead of throwing`() {
-        val address = CameraAddress(host = LOOPBACK.hostAddress, infoPort = 9)
+        val address = CameraAddress(host = HOST, infoPort = 9)
 
         assertNull(runBlocking { devinfoProbe({ throw IOException("network gone") }, address, 100.milliseconds) })
         assertNull(runBlocking { devinfoProbe({ throw SecurityException("no access") }, address, 100.milliseconds) })
@@ -129,7 +131,7 @@ class ScopeProbeTest {
 
     @Test
     fun `an invalid camera address gives no answer instead of throwing`() {
-        assertNull(probe(CameraAddress(host = LOOPBACK.hostAddress, infoPort = 70_000)))
+        assertNull(probe(CameraAddress(host = HOST, infoPort = 70_000)))
         assertTrue(opened.single().isClosed)
     }
 
@@ -152,5 +154,15 @@ class ScopeProbeTest {
         assertNull(accessPointOf(devinfoReply(payload = devinfoPayload(mac = List(6) { 0 }))))
         assertNull(accessPointOf(devinfoReply(payload = devinfoPayload(mac = List(6) { 0xff }))))
         assertNull(accessPointOf(devinfoReply().copyOf(12 + 0x76)))
+    }
+
+    @Test
+    fun `isMacAddress accepts the form accessPointOf writes and nothing else`() {
+        assertTrue(isMacAddress("44:73:07:27:a1:9f"))
+        assertFalse(isMacAddress("44:73:07:27:A1:9F"))
+        assertFalse(isMacAddress("44:73:07:27:a1"))
+        assertFalse(isMacAddress("44:73:07:27:a1:9f:00"))
+        assertFalse(isMacAddress("44-73-07-27-a1-9f"))
+        assertFalse(isMacAddress(""))
     }
 }
