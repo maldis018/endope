@@ -1,7 +1,9 @@
 package dev.aldis.endope.viewer.chrome
 
 import kotlin.test.Test
+import dev.aldis.endope.viewer.snapshot.SHUTTER_SIZE_DP
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class ViewerLayoutTest {
     @Test
@@ -26,5 +28,10 @@ class ViewerLayoutTest {
         val edge = 2 * SIDE_RAIL_WIDTH_DP
         assertEquals(ViewerLayout.SideRails, viewerLayoutFor(widthDp = 400f + edge, heightDp = 400f))
         assertEquals(ViewerLayout.Stacked, viewerLayoutFor(widthDp = 400f + edge - 1f, heightDp = 400f))
+    }
+
+    @Test
+    fun `a rail is wider than the shutter, so the shutter never reaches the picture once the rails are chosen`() {
+        assertTrue(SIDE_RAIL_WIDTH_DP > SHUTTER_SIZE_DP, "rail $SIDE_RAIL_WIDTH_DP, shutter $SHUTTER_SIZE_DP")
     }
 }

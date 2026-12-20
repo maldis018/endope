@@ -9,8 +9,12 @@ enum class ViewerLayout {
     SideRails,
 }
 
-/** The width in dp of one side rail, with its padding. */
-const val SIDE_RAIL_WIDTH_DP = 80f
+/**
+ * The width in dp of each side rail, with its padding: the status column on the left and the shutter column on the
+ * right are both exactly this wide, and [viewerLayoutFor] asks for this much black on each side of the picture. It
+ * must stay wider than the shutter, the widest control in either rail.
+ */
+const val SIDE_RAIL_WIDTH_DP = 88f
 
 /**
  * The layout for a viewer area of [widthDp] by [heightDp].
