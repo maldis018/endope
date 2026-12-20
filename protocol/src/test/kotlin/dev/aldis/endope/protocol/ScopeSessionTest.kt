@@ -156,7 +156,7 @@ internal class ScopeSessionTest {
         Rig(ledOnConnect = ledOnConnect).use { rig ->
             rig.session.start()
             rig.awaitState(SessionState.Streaming)
-            val leds = rig.camera.commandsOf(Cmd.LED)
+            val leds = rig.camera.firstTriesOf(Cmd.LED)
             if (ledOnConnect) {
                 val led = leds.single()
                 assertContentEquals(ledRequest(led.header.seq, on = true), led.bytes)
@@ -175,13 +175,13 @@ internal class ScopeSessionTest {
             rig.awaitState(SessionState.Streaming)
             rig.camera.streamOnOpenVideo = false
             rig.camera.streaming = false
-            Thread.sleep(20) // let a frame in progress finish
-            val lastSent = rig.camera.lastFrameSentAt
             val framesBefore = frames.size
 
-            eventually("two re-sends") { rig.camera.commandsOf(Cmd.OPEN_VIDEO).size >= 3 }
-            val (_, first, second) = rig.camera.commandsOf(Cmd.OPEN_VIDEO).map { it.atNanos }
-            assertTrue(first - lastSent >= resendAfter.inWholeNanoseconds, "re-sent too early")
+            eventually("two re-sends") { rig.camera.firstTriesOf(Cmd.OPEN_VIDEO).size >= 3 }
+            val (_, first, second) = rig.camera.firstTriesOf(Cmd.OPEN_VIDEO).map { it.atNanos }
+            // Timed from the last frame the session completed: under load the camera's last frame may be lost.
+            val lastSeen = frames.last { it.receivedAtNanos < first }.receivedAtNanos
+            assertTrue(first - lastSeen >= resendAfter.inWholeNanoseconds, "re-sent too early")
             assertTrue(second - first >= resendAfter.inWholeNanoseconds, "re-sent again too early")
 
             rig.camera.streamOnOpenVideo = true
@@ -199,7 +199,7 @@ internal class ScopeSessionTest {
                 rig.session.start()
                 rig.awaitState(SessionState.Reconnecting)
                 val reconnectingAt = rig.states.last { it.first == SessionState.Reconnecting }.second
-                val opens = rig.camera.commandsOf(Cmd.OPEN_VIDEO).map { it.atNanos }
+                val opens = rig.camera.firstTriesOf(Cmd.OPEN_VIDEO).map { it.atNanos }
                 val firstOpen = opens.first()
                 assertTrue(reconnectingAt - firstOpen >= reconnectAfter.inWholeNanoseconds, "reconnected too early")
                 val resent = opens.drop(1).firstOrNull { it < reconnectingAt }
@@ -240,18 +240,18 @@ internal class ScopeSessionTest {
     @Test
     fun `a camera silent past reconnectAfter gives Reconnecting, then Streaming when it speaks again`() = runBlocking {
         Rig().use { rig ->
+            val frames = rig.recordFrames()
             rig.session.start()
             rig.awaitState(SessionState.Streaming)
             rig.camera.devinfoReply = DevinfoReply.SILENT
             rig.camera.answerOpenVideo = false
             rig.camera.streamOnOpenVideo = false
             rig.camera.streaming = false
-            Thread.sleep(20)
-            val lastSent = rig.camera.lastFrameSentAt
 
             rig.awaitState(SessionState.Reconnecting)
             val reconnectingAt = rig.states.last { it.first == SessionState.Reconnecting }.second
-            assertTrue(reconnectingAt - lastSent >= reconnectAfter.inWholeNanoseconds, "reconnected too early")
+            val lastSeen = frames.last().receivedAtNanos
+            assertTrue(reconnectingAt - lastSeen >= reconnectAfter.inWholeNanoseconds, "reconnected too early")
             val devinfosBefore = rig.camera.commandsOf(Cmd.DEVINFO).size
             eventually("devinfo re-sent while reconnecting") { rig.camera.commandsOf(Cmd.DEVINFO).size > devinfosBefore }
             assertEquals(SessionState.Reconnecting, rig.session.state.value)
@@ -365,7 +365,7 @@ internal class ScopeSessionTest {
             rig.session.start()
             delay(100)
             assertEquals(SessionState.Streaming, rig.session.state.value)
-            assertEquals(1, rig.camera.commandsOf(Cmd.DEVINFO).size)
+            assertEquals(1, rig.camera.firstTriesOf(Cmd.DEVINFO).size)
         }
     }
 
@@ -523,21 +523,22 @@ internal class ScopeSessionTest {
             rig.session.start()
             rig.awaitState(SessionState.Streaming)
             assertTrue(rig.session.setLed(false))
-            val led = rig.camera.commandsOf(Cmd.LED).single()
+            val led = rig.camera.firstTriesOf(Cmd.LED).single()
             assertContentEquals(ledRequest(led.header.seq, on = false), led.bytes)
         }
     }
 
     @Test
     fun `setLed right after start, before the run has its sockets, reaches the camera`() = runBlocking {
-        Rig().use { rig ->
+        // A long timeout: this is about the race, not about a camera starved of CPU missing a 40 ms reply.
+        Rig(timeout = 1.seconds).use { rig ->
             // The run resolves the camera address on Dispatchers.IO; a setLed that wins the race used to find it unset.
             repeat(100) { attempt ->
                 rig.session.start()
                 assertTrue(rig.session.setLed(true), "attempt $attempt")
                 rig.session.stop()
             }
-            assertEquals(100, rig.camera.commandsOf(Cmd.LED).size)
+            assertEquals(100, rig.camera.firstTriesOf(Cmd.LED).size)
             assertTrue(rig.sockets.allClosed)
         }
     }
@@ -550,8 +551,11 @@ internal class ScopeSessionTest {
             rig.session.start()
             rig.awaitState(SessionState.Streaming)
             assertFalse(rig.session.setLed(true))
-            val expectedTries = if (how == "silent") commandRetries else 1
-            assertEquals(expectedTries, rig.camera.commandsOf(Cmd.LED).size)
+            if (how == "silent") {
+                assertEquals(commandRetries, rig.camera.commandsOf(Cmd.LED).size)
+            } else {
+                assertEquals(1, rig.camera.firstTriesOf(Cmd.LED).size)
+            }
         }
     }
 

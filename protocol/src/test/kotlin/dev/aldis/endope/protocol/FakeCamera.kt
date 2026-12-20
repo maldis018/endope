@@ -68,10 +68,7 @@ internal class FakeCamera : AutoCloseable {
     private val framesSentCount = AtomicInteger()
     val framesSent: Int get() = framesSentCount.get()
 
-    /** nanoTime after the last fragment of the last frame left, and that frame's id. */
-    @Volatile var lastFrameSentAt: Long = 0
-        private set
-
+    /** The id of the last frame sent. */
     @Volatile var lastFrameId: Int = -1
         private set
 
@@ -87,6 +84,9 @@ internal class FakeCamera : AutoCloseable {
     )
 
     fun commandsOf(cmd: Int): List<Received> = commands.filter { it.header.cmd == cmd }
+
+    /** The first try of each [cmd] command: a slow reply makes the session retry with the same seq. */
+    fun firstTriesOf(cmd: Int): List<Received> = commandsOf(cmd).distinctBy { it.header.seq }
 
     /** Sends [packet] to the session's status port, as the scope pushes status. */
     fun pushStatus(packet: ByteArray) {
@@ -212,7 +212,6 @@ internal class FakeCamera : AutoCloseable {
                 out.send(DatagramPacket(datagram, datagram.size, InetSocketAddress(LOOPBACK, port)))
             }
         }
-        lastFrameSentAt = System.nanoTime()
         lastFrameId = id
         framesSentCount.incrementAndGet()
     }
