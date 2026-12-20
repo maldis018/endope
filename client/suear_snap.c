@@ -5,14 +5,30 @@
  * (see docs/protocol.md). Builds on Linux and Android (NDK).
  *
  * Usage: suear_snap [-i 192.168.1.1] [-n frames] [-o prefix] [-t seconds]
+ *                   [-R dump] [-N] [-P seconds]
  *   -n 0 streams until the timeout. Battery level is printed to stdout
  *   whenever it changes (status push on UDP 10007).
+ *
+ * Capture and keepalive-test switches (see "Raw dump format" in
+ * docs/protocol.md):
+ *   -R path     write every UDP datagram sent or received to a raw dump file
+ *               (parse it with tools/suear_dump.py). The file is complete up
+ *               to the last whole record when the run is stopped by SIGINT,
+ *               SIGTERM or SIGHUP. A failed open or write is an error and
+ *               makes the exit status nonzero.
+ *   -N          never re-send open video after a 2 s gap; log each gap start
+ *               and end on stderr instead (tests whether it is a keepalive).
+ *   -P seconds  print a progress line on stderr every N seconds: elapsed
+ *               time, frames, dropped frames, status packets, and seconds
+ *               since the last complete frame.
  */
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,10 +54,105 @@
 
 static uint16_t g_seq;
 
+/* Raw dump (-R). Format version 1, all integers little-endian:
+ *   file header, 16 bytes: "SUEARDMP", u32 version = 1, u32 reserved = 0
+ *   per datagram: u64 microseconds since start (CLOCK_MONOTONIC), u8 channel,
+ *   u8 direction, u16 length, then the UDP payload exactly as on the wire. */
+#define DUMP_MAGIC "SUEARDMP"
+#define DUMP_VERSION 1
+#define DUMP_RECORD_HEADER 12
+enum { CH_PICTURE = 0, CH_STATUS = 1, CH_INFO = 2, CH_VIDEO = 3 };
+enum { DIR_RECV = 0, DIR_SENT = 1 };
+
+static int g_dump_fd = -1;
+static int g_dump_failed;
+static off_t g_dump_good_off; /* end of the last whole record written */
+static uint64_t g_start_us;
+static volatile sig_atomic_t g_stop; /* set by SIGINT, SIGTERM, SIGHUP while dumping */
+static int g_status_packets;
+
 static void put16(uint8_t *p, uint16_t v) { p[0] = v & 0xff; p[1] = v >> 8; }
 static void put32(uint8_t *p, uint32_t v) { put16(p, v & 0xffff); put16(p + 2, v >> 16); }
 static uint16_t get16(const uint8_t *p) { return p[0] | (p[1] << 8); }
 static uint32_t get32(const uint8_t *p) { return get16(p) | ((uint32_t)get16(p + 2) << 16); }
+
+static uint64_t mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+static uint64_t elapsed_us(void) { return mono_us() - g_start_us; }
+
+/*
+ * Write all of buf to the dump. Any failure is reported once and stops the
+ * run, and the file is cut back to its last whole record so it still parses.
+ */
+static int dump_write(const uint8_t *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(g_dump_fd, buf + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) {
+            fprintf(stderr, "raw dump: write failed: %s\n", w < 0 ? strerror(errno) : "short write");
+            g_dump_failed = 1;
+            g_stop = 1;
+            if (ftruncate(g_dump_fd, g_dump_good_off) < 0) { /* best effort, e.g. not a regular file */ }
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    g_dump_good_off += (off_t)len;
+    return 0;
+}
+
+static void dump_record(int channel, int dir, const uint8_t *data, int len)
+{
+    static uint8_t rec[DUMP_RECORD_HEADER + 0xffff];
+    if (g_dump_fd < 0 || g_dump_failed || len < 0 || len > 0xffff) return;
+    uint64_t t = elapsed_us();
+    put32(rec, (uint32_t)(t & 0xffffffffu));
+    put32(rec + 4, (uint32_t)(t >> 32));
+    rec[8] = channel;
+    rec[9] = dir;
+    put16(rec + 10, len);
+    memcpy(rec + DUMP_RECORD_HEADER, data, len);
+    /* One write() per record, so a signal never leaves half a record behind. */
+    dump_write(rec, DUMP_RECORD_HEADER + len);
+}
+
+static int dump_open(const char *path)
+{
+    g_dump_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (g_dump_fd < 0) {
+        fprintf(stderr, "raw dump: can't open %s: %s\n", path, strerror(errno));
+        return -1;
+    }
+    uint8_t hdr[16] = DUMP_MAGIC;
+    put32(hdr + 8, DUMP_VERSION);
+    put32(hdr + 12, 0);
+    return dump_write(hdr, sizeof hdr);
+}
+
+/* Returns 0 if the dump (if any) was written and closed cleanly. */
+static int dump_close(void)
+{
+    if (g_dump_fd < 0) return 0;
+    int rc = g_dump_failed ? -1 : 0;
+    if (close(g_dump_fd) < 0) {
+        fprintf(stderr, "raw dump: close failed: %s\n", strerror(errno));
+        rc = -1;
+    }
+    g_dump_fd = -1;
+    return rc;
+}
+
+static void on_stop_signal(int sig)
+{
+    (void)sig;
+    g_stop = 1;
+}
 
 static void hexdump(const char *label, const uint8_t *b, int n)
 {
@@ -77,12 +188,15 @@ static int command(const char *ip, int port, uint16_t cmd, const uint8_t *payloa
     memcpy(req + 12, payload, payload_len);
     int req_len = 12 + payload_len;
 
-    for (int i = 0; i < tries; i++) {
+    int channel = port == PORT_INFO ? CH_INFO : CH_VIDEO;
+    for (int i = 0; i < tries && !g_stop; i++) {
         if (sendto(fd, req, req_len, 0, (struct sockaddr *)&to, sizeof to) < 0) {
             perror("sendto");
             break;
         }
+        dump_record(channel, DIR_SENT, req, req_len);
         int n = recvfrom(fd, reply, 4096, 0, NULL, NULL);
+        if (n >= 0) dump_record(channel, DIR_RECV, reply, n);
         if (n >= 12 && get32(reply) == CMD_MAGIC && get16(reply + 4) == seq) {
             close(fd);
             if (get16(reply + 6) != cmd)
@@ -130,14 +244,17 @@ static void handle_status(int sfd)
     struct sockaddr_in from;
     socklen_t fl = sizeof from;
     int n = recvfrom(sfd, b, sizeof b, 0, (struct sockaddr *)&from, &fl);
+    if (n >= 0) dump_record(CH_STATUS, DIR_RECV, b, n);
     static int dumped;
     if (n > 0 && (g_verbose || dumped < 3)) { hexdump("status packet", b, n < 48 ? n : 48); dumped++; }
     if (n < 12 || get32(b) != CMD_MAGIC || get16(b + 6) != CMD_STATUS)
         return;
+    g_status_packets++;
     if (b[8] != 0) {
         b[8] = 0;
         put16(b + 10, 0);
         sendto(sfd, b, 12, 0, (struct sockaddr *)&from, fl);
+        dump_record(CH_STATUS, DIR_SENT, b, 12);
     }
     if (n < 15) return;
     int sub = b[12];
@@ -298,15 +415,16 @@ static int open_video(const char *ip, uint16_t pic_port, int have_aux, uint16_t 
     return reply[9] == 0 ? 0 : -1;
 }
 
-int main(int argc, char **argv)
+static int run(int argc, char **argv)
 {
     const char *ip = "192.168.1.1";
     const char *prefix = "frame";
     int want = 1, timeout_s = 15, opt, show_accel = 0, control_only = 0, stream = 0;
     g_info = stdout;
     int led = -1, exp_auto = -1, exp_abs = -1;
-    const char *param_set = NULL;
-    while ((opt = getopt(argc, argv, "i:n:o:t:avSFL:e:gp:")) != -1) {
+    const char *param_set = NULL, *dump_path = NULL;
+    int no_resend = 0, progress_s = 0;
+    while ((opt = getopt(argc, argv, "i:n:o:t:avSFL:e:gp:R:NP:")) != -1) {
         switch (opt) {
         case 'i': ip = optarg; break;
         case 'n': want = atoi(optarg); break;
@@ -323,10 +441,19 @@ int main(int argc, char **argv)
             break;
         case 'g': control_only = 1; break;
         case 'p': param_set = optarg; control_only = 1; break;
+        case 'R': dump_path = optarg; break;
+        case 'N': no_resend = 1; break;
+        case 'P':
+            progress_s = atoi(optarg);
+            if (progress_s <= 0) { fprintf(stderr, "-P needs a positive number of seconds\n"); return 2; }
+            break;
         default:
             fprintf(stderr,
                     "usage: %s [-i ip] [-n frames] [-o prefix] [-t seconds] [-a] [-v] [-S]\n"
                     "       -S streams MJPEG to stdout, -F framed with accelerometer (status on stderr)\n"
+                    "       -R path   write every datagram sent or received to a raw dump (docs/protocol.md)\n"
+                    "       -N        never re-send open video after a 2 s gap, log the gaps instead\n"
+                    "       -P secs   print a progress line on stderr every N seconds\n"
                     "       %s -g                 read LED, exposure, image parameters\n"
                     "       %s -L 0..100          LED brightness (0 = off)\n"
                     "       %s -e auto,absolute   exposure\n"
@@ -338,6 +465,16 @@ int main(int argc, char **argv)
     if (stream) g_info = stderr;
     srand(time(NULL));
     g_seq = rand() & 0xffff;
+    g_start_us = mono_us();
+    if (dump_path) {
+        if (dump_open(dump_path) < 0) return 1;
+        /* No SA_RESTART: a signal must interrupt poll, recvfrom and write. */
+        struct sigaction sa = {.sa_handler = on_stop_signal};
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGHUP, &sa, NULL);
+    }
 
     if (control_only) {
         int rc = 0;
@@ -352,7 +489,8 @@ int main(int argc, char **argv)
     uint8_t reply[4096];
     int n = command(ip, PORT_INFO, CMD_DEVINFO, NULL, 0, 0, reply, 20);
     if (n < 0) {
-        fprintf(stderr, "device info: no reply from %s:%d (are you on the Suear Wi-Fi?)\n", ip, PORT_INFO);
+        if (g_stop) fprintf(stderr, "stopped by signal before the camera answered\n");
+        else fprintf(stderr, "device info: no reply from %s:%d (are you on the Suear Wi-Fi?)\n", ip, PORT_INFO);
         return 1;
     }
     hexdump("device info reply", reply, n);
@@ -382,21 +520,61 @@ int main(int argc, char **argv)
     time_t start = time(NULL);
     struct pollfd pfd[2] = {{.fd = fd, .events = POLLIN}, {.fd = status_fd, .events = POLLIN}};
 
+    /*
+     * Gap and progress bookkeeping. idle_ms counts how long poll has been
+     * quiet on both sockets (the 2 s re-send rule). last_pic_us is the last
+     * picture datagram, last_frame_us the last complete frame, both in
+     * elapsed_us() time. dropped counts frames that never completed,
+     * including ones abandoned when the next frame id arrived first.
+     */
+    int idle_ms = 0, dropped = 0, in_gap = 0;
+    uint64_t gap_start_us = 0, last_pic_us = elapsed_us(), last_frame_us = last_pic_us, next_progress_us = 0;
+    if (progress_s) next_progress_us = (uint64_t)progress_s * 1000000u;
+    /* Wake more often than 2 s when something has to react quickly. */
+    int poll_ms = (dump_path || progress_s || no_resend) ? 500 : 2000;
+
     /* want == 0: no frame limit, run until the timeout (useful for status). */
-    while ((want == 0 || saved < want) && time(NULL) - start < timeout_s) {
-        int pr = poll(pfd, status_fd >= 0 ? 2 : 1, 2000);
+    while ((want == 0 || saved < want) && time(NULL) - start < timeout_s && !g_stop) {
+        int pr = poll(pfd, status_fd >= 0 ? 2 : 1, poll_ms);
+        if (pr < 0 && errno == EINTR) continue;
         if (pr < 0) { perror("poll"); break; }
+        if (progress_s && elapsed_us() >= next_progress_us) {
+            fprintf(stderr, "progress: %.1fs, %d frames, %d dropped, %d status packets, %.1fs since last frame\n",
+                    elapsed_us() / 1e6, saved, dropped, g_status_packets,
+                    (elapsed_us() - last_frame_us) / 1e6);
+            next_progress_us += (uint64_t)progress_s * 1000000u;
+        }
+        if (no_resend && !in_gap && elapsed_us() - last_pic_us >= 2000000u) {
+            in_gap = 1;
+            gap_start_us = last_pic_us;
+            fprintf(stderr, "video gap started at %.3fs (noticed at %.3fs)\n", gap_start_us / 1e6,
+                    elapsed_us() / 1e6);
+        }
         if (pr == 0) {
-            fprintf(stderr, "no video for 2s, re-sending open video\n");
-            open_video(ip, pic_port, have_aux, aux_port);
+            idle_ms += poll_ms;
+            if (idle_ms >= 2000) {
+                idle_ms = 0;
+                if (no_resend) continue; /* -N: keepalive test, stay quiet on the wire */
+                fprintf(stderr, "no video for 2s, re-sending open video\n");
+                open_video(ip, pic_port, have_aux, aux_port);
+            }
             continue;
         }
+        idle_ms = 0;
         if (status_fd >= 0 && (pfd[1].revents & POLLIN))
             handle_status(status_fd);
         if (!(pfd[0].revents & POLLIN))
             continue;
         int r = recvfrom(fd, pkt, sizeof pkt, 0, NULL, NULL);
+        if (r < 0 && errno == EINTR) continue;
         if (r < 0) { perror("recvfrom"); break; }
+        dump_record(CH_PICTURE, DIR_RECV, pkt, r);
+        last_pic_us = elapsed_us();
+        if (in_gap) {
+            in_gap = 0;
+            fprintf(stderr, "video gap ended at %.3fs, lasted %.3fs\n", last_pic_us / 1e6,
+                    (last_pic_us - gap_start_us) / 1e6);
+        }
         if (dumped < 3) { hexdump("video packet head", pkt, r < 48 ? r : 48); dumped++; }
         static int last_flags = -1;
         if (g_verbose && r >= 16 && pkt[5] != last_flags) {
@@ -413,6 +591,7 @@ int main(int argc, char **argv)
 
         if (fid != cur_fid || (uint8_t)(last_seq + 1) != seq) {
             /* New frame, or a gap. Start over only on a frame's first piece. */
+            if (fid != cur_fid && frags > 0) dropped++; /* previous frame never got its last fragment */
             flen = 0;
             frags = 0;
             cur_fid = fid;
@@ -456,7 +635,9 @@ int main(int argc, char **argv)
                             name, flen, frags, w, h, type);
                     saved++;
                 }
+                last_frame_us = elapsed_us();
             } else {
+                dropped++;
                 fprintf(stderr, "dropped frame %d: %d/%d fragments, starts %02x %02x\n",
                         fid, frags, count, flen ? frame[0] : 0, flen > 1 ? frame[1] : 0);
             }
@@ -469,6 +650,14 @@ int main(int argc, char **argv)
     close(fd);
     if (aux_fd >= 0) close(aux_fd);
     if (status_fd >= 0) close(status_fd);
+    if (g_stop) fprintf(stderr, "stopped by signal\n");
     fprintf(stderr, "%d frame(s) saved\n", saved);
     return saved ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    int rc = run(argc, argv);
+    if (dump_close() < 0) return 1; /* a capture with write errors is a failure */
+    return rc;
 }
