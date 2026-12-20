@@ -10,11 +10,14 @@
     <string name="connect_status_wifi_off">Wi-Fi is off. Turn it on and try again.</string>
     <string name="connect_status_permission_denied">Endope needs permission to find the scope\'s Wi-Fi. Allow it and try again.</string>
     <string name="connect_status_lost">Lost the connection to the scope</string>
+    <string name="connect_status_vpn">A VPN is blocking the scope. Exclude Endope in your VPN\'s split tunneling, or turn the VPN off.</string>
     <string name="viewer_picture_description">Live picture from the scope</string>
     <string name="viewer_readout">%1$s  %2$s fps</string>
     <string name="viewer_state_connecting">Connecting</string>
     <string name="viewer_state_live">Live</string>
     <string name="viewer_state_reconnecting">Reconnecting</string>
     <string name="viewer_state_stopped">Stopped</string>
+    <string name="viewer_state_cannot_decode">Cannot decode the picture</string>
+    <string name="viewer_skipped">%1$d skipped</string>
     <string name="viewer_state_failed">Connection failed: %1$s</string>
 </resources>

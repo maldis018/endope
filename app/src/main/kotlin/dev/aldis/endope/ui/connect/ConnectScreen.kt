@@ -111,6 +111,7 @@ private fun ConnectStatus(message: ConnectMessage, modifier: Modifier = Modifier
         ConnectMessage.WifiOff -> R.string.connect_status_wifi_off
         ConnectMessage.PermissionDenied -> R.string.connect_status_permission_denied
         ConnectMessage.Lost -> R.string.connect_status_lost
+        ConnectMessage.VpnBlocking -> R.string.connect_status_vpn
     }
     Column(
         modifier = modifier,
@@ -136,6 +137,7 @@ private fun ConnectButton(message: ConnectMessage, onConnect: () -> Unit, modifi
         ConnectMessage.Declined,
         ConnectMessage.WifiOff,
         ConnectMessage.PermissionDenied,
+        ConnectMessage.VpnBlocking,
         -> R.string.connect_button_retry
         else -> R.string.connect_button
     }

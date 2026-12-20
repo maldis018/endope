@@ -49,17 +49,23 @@ fun ViewerScreen(state: ViewerUiState, modifier: Modifier = Modifier) {
 
 @Composable
 private fun readoutText(state: ViewerUiState): String {
-    val label = when (readoutLabel(state.session)) {
+    val label = when (readoutLabel(state.network, state.session, state.frame != null, state.decodeFailures)) {
         ReadoutLabel.Connecting -> stringResource(R.string.viewer_state_connecting)
         ReadoutLabel.Live -> stringResource(R.string.viewer_state_live)
         ReadoutLabel.Reconnecting -> stringResource(R.string.viewer_state_reconnecting)
         ReadoutLabel.Stopped -> stringResource(R.string.viewer_state_stopped)
+        ReadoutLabel.CannotDecode -> stringResource(R.string.viewer_state_cannot_decode)
         ReadoutLabel.Failed -> stringResource(
             R.string.viewer_state_failed,
             (state.session as? SessionState.Failed)?.reason.orEmpty(),
         )
     }
-    return stringResource(R.string.viewer_readout, label, formatFps(state.framesPerSecond))
+    val readout = stringResource(R.string.viewer_readout, label, formatFps(state.framesPerSecond))
+    return if (state.decodeFailures > 0) {
+        readout + "  " + stringResource(R.string.viewer_skipped, state.decodeFailures)
+    } else {
+        readout
+    }
 }
 
 /** The viewer is black under the system bars, so their icons must be light whatever the system theme is. */
