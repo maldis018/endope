@@ -1,7 +1,7 @@
 package dev.aldis.endope.viewer
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -44,6 +44,7 @@ import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.viewer.chrome.DebugInfo
 import dev.aldis.endope.viewer.chrome.SettingsSheet
 import dev.aldis.endope.viewer.chrome.StatusChip
+import dev.aldis.endope.viewer.chrome.ViewerLayout
 import dev.aldis.endope.viewer.chrome.ViewerTopBar
 import dev.aldis.endope.viewer.chrome.appVersionName
 import dev.aldis.endope.viewer.chrome.connectionQuality
@@ -51,6 +52,7 @@ import dev.aldis.endope.viewer.chrome.isPictureDimmed
 import dev.aldis.endope.viewer.chrome.keepScreenOnFor
 import dev.aldis.endope.viewer.chrome.lowBatteryStep
 import dev.aldis.endope.viewer.chrome.statusChipFor
+import dev.aldis.endope.viewer.chrome.viewerLayoutFor
 import dev.aldis.endope.viewer.picture.ScopePicture
 import dev.aldis.endope.viewer.snapshot.SnapshotControls
 import dev.aldis.endope.viewer.snapshot.SnapshotFlash
@@ -100,7 +102,9 @@ fun ViewerScreen(
     val scope = rememberCoroutineScope()
     val noViewer = stringResource(R.string.snapshot_no_viewer)
 
-    Box(modifier = modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+        val layout = viewerLayoutFor(maxWidth.value, maxHeight.value)
+        val rails = layout == ViewerLayout.SideRails
         val frame = state.frame
         if (frame != null) {
             ScopePicture(
@@ -132,19 +136,17 @@ fun ViewerScreen(
                 )
             }
         }
+        // Stacked: a bar across the top and the shutter row at the bottom. Side rails (landscape): the status column
+        // on the left and the shutter column on the right, over the black beside the picture.
         ViewerTopBar(
             battery = state.battery,
             quality = quality,
             onSettings = { showSettings = true },
-            modifier = Modifier.align(Alignment.TopCenter),
+            modifier = Modifier.align(if (rails) Alignment.CenterStart else Alignment.TopCenter),
+            vertical = rails,
         )
         SnapshotFlash(cameraState.shots)
-        Column(
-            modifier = Modifier.align(Alignment.BottomCenter),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            SnackbarHost(snackbarHost)
-            Text(text = readoutText(state), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
+        val controls = @Composable { modifier: Modifier ->
             SnapshotControls(
                 shutterEnabled = shutterEnabled(hasPicture = frame != null, saving = cameraState.saving),
                 onShutter = {
@@ -158,9 +160,19 @@ fun ViewerScreen(
                 },
                 autoRotate = state.settings.autoRotate,
                 onAutoRotateChange = { on -> onSettingsChange { it.copy(autoRotate = on) } },
-                modifier = Modifier.padding(bottom = 16.dp),
+                modifier = modifier,
+                vertical = rails,
             )
         }
+        Column(
+            modifier = Modifier.align(Alignment.BottomCenter),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            SnackbarHost(snackbarHost)
+            Text(text = readoutText(state), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
+            if (!rails) controls(Modifier.padding(bottom = 16.dp))
+        }
+        if (rails) controls(Modifier.align(Alignment.CenterEnd).padding(end = 12.dp))
     }
 
     if (showSettings) {
