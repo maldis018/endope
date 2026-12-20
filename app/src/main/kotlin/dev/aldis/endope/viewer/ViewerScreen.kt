@@ -56,6 +56,7 @@ import dev.aldis.endope.viewer.chrome.connectionQuality
 import dev.aldis.endope.viewer.chrome.isPictureDimmed
 import dev.aldis.endope.viewer.chrome.keepScreenOnFor
 import dev.aldis.endope.viewer.chrome.lowBatteryStep
+import dev.aldis.endope.viewer.chrome.pictureIsCurrent
 import dev.aldis.endope.viewer.chrome.statusChipFor
 import dev.aldis.endope.viewer.chrome.viewerLayoutFor
 import dev.aldis.endope.viewer.picture.ScopePicture
@@ -169,8 +170,9 @@ fun ViewerScreen(
             vertical = rails,
         )
         SnapshotFlash(cameraState.shots)
-        // A stale picture, kept up while the link is being won back, must not be saved as if it were current.
-        val live = quality == ConnectionQuality.Streaming
+        // A stale picture, kept up while the link is being won back or after the camera went quiet, must not be saved
+        // as if it were current.
+        val live = pictureIsCurrent(quality, state.frameStale)
         val controls = @Composable { modifier: Modifier ->
             SnapshotControls(
                 shutterEnabled = shutterEnabled(
