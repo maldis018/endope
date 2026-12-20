@@ -49,6 +49,13 @@ internal class ScopeSessionTest {
     /** Upper bound for anything that should happen promptly, generous for a loaded machine; reached only on failure. */
     private val patience = 15.seconds
 
+    /**
+     * Upper bounds for the watchdog, each below the [SessionConfig] default it stands in for (2 s and 10 s), so a
+     * session that ignored the configured value would fail even though [patience] is longer.
+     */
+    private val resendWithin = 1.5.seconds
+    private val reconnectWithin = 5.seconds
+
     private fun config(camera: FakeCamera, ledOnConnect: Boolean, timeout: Duration, reconnect: Duration) =
         SessionConfig(
             address = camera.address,
@@ -182,6 +189,7 @@ internal class ScopeSessionTest {
             // Timed from the last frame the session completed: under load the camera's last frame may be lost.
             val lastSeen = frames.last { it.receivedAtNanos < first }.receivedAtNanos
             assertTrue(first - lastSeen >= resendAfter.inWholeNanoseconds, "re-sent too early")
+            assertTrue(first - lastSeen < resendWithin.inWholeNanoseconds, "re-sent too late")
             assertTrue(second - first >= resendAfter.inWholeNanoseconds, "re-sent again too early")
 
             rig.camera.streamOnOpenVideo = true
@@ -202,9 +210,11 @@ internal class ScopeSessionTest {
                 val opens = rig.camera.firstTriesOf(Cmd.OPEN_VIDEO).map { it.atNanos }
                 val firstOpen = opens.first()
                 assertTrue(reconnectingAt - firstOpen >= reconnectAfter.inWholeNanoseconds, "reconnected too early")
+                assertTrue(reconnectingAt - firstOpen < reconnectWithin.inWholeNanoseconds, "reconnected too late")
                 val resent = opens.drop(1).firstOrNull { it < reconnectingAt }
                 assertNotNull(resent, "no open video re-sent before Reconnecting")
                 assertTrue(resent - firstOpen >= resendAfter.inWholeNanoseconds, "re-sent too early")
+                assertTrue(resent - firstOpen < resendWithin.inWholeNanoseconds, "re-sent too late")
                 eventually("devinfo re-run") {
                     rig.camera.commandsOf(Cmd.DEVINFO).any { it.atNanos > reconnectingAt }
                 }
@@ -221,12 +231,16 @@ internal class ScopeSessionTest {
     @Test
     fun `frames coming back during Reconnecting end the devinfo retries`() = runBlocking {
         Rig().use { rig ->
+            val frames = rig.recordFrames()
             rig.session.start()
             rig.awaitState(SessionState.Streaming)
             rig.camera.devinfoReply = DevinfoReply.SILENT
             rig.camera.streamOnOpenVideo = false
             rig.camera.streaming = false
             rig.awaitState(SessionState.Reconnecting)
+            val reconnectingAt = rig.states.last { it.first == SessionState.Reconnecting }.second
+            val quietFor = reconnectingAt - frames.last().receivedAtNanos
+            assertTrue(quietFor < reconnectWithin.inWholeNanoseconds, "reconnected too late")
             eventually("devinfo retried") { rig.camera.commandsOf(Cmd.DEVINFO).size >= 2 }
 
             rig.camera.streaming = true
@@ -252,6 +266,7 @@ internal class ScopeSessionTest {
             val reconnectingAt = rig.states.last { it.first == SessionState.Reconnecting }.second
             val lastSeen = frames.last().receivedAtNanos
             assertTrue(reconnectingAt - lastSeen >= reconnectAfter.inWholeNanoseconds, "reconnected too early")
+            assertTrue(reconnectingAt - lastSeen < reconnectWithin.inWholeNanoseconds, "reconnected too late")
             val devinfosBefore = rig.camera.commandsOf(Cmd.DEVINFO).size
             eventually("devinfo re-sent while reconnecting") { rig.camera.commandsOf(Cmd.DEVINFO).size > devinfosBefore }
             assertEquals(SessionState.Reconnecting, rig.session.state.value)
