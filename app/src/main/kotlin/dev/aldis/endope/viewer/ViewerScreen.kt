@@ -1,5 +1,6 @@
 package dev.aldis.endope.viewer
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -77,6 +78,8 @@ import kotlinx.coroutines.launch
  * @param onSettingsChange applies a change to the stored viewer settings, from the sheet, from the auto-rotate toggle
  * and from a long-press calibration (which stores the new upright offset)
  * @param latestJpeg the JPEG of the picture shown, as received, for the shutter; null when there is none
+ * @param onLeave Back with no sheet open: leave the viewer for the Connect screen and give the network back. With the
+ * sheet open, Back closes the sheet instead (see [SettingsSheet]).
  */
 @Composable
 fun ViewerScreen(
@@ -84,11 +87,14 @@ fun ViewerScreen(
     modifier: Modifier = Modifier,
     onSettingsChange: ((ViewerSettings) -> ViewerSettings) -> Unit = {},
     latestJpeg: () -> ByteArray? = { null },
+    onLeave: () -> Unit = {},
 ) {
     LightSystemBarIcons()
     KeepScreenOn(keepScreenOnFor(state.session, state.settings))
     val quality = connectionQuality(state.network, state.session)
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    // The sheet is a dialog with its own back handling, but this one must stay out of its way while it is open.
+    BackHandler(enabled = !showSettings, onBack = onLeave)
     val snackbarHost = remember { SnackbarHostState() }
     LowBatterySnackbar(state.battery, snackbarHost)
     val camera = viewModel<SnapshotViewModel>(factory = SnapshotViewModel.Factory).camera

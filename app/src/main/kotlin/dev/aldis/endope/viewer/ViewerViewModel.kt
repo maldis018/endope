@@ -288,6 +288,17 @@ class ViewerViewModel(
         }
     }
 
+    /**
+     * The user left the viewer with Back: stop the session and give the scope's network back at once, so the phone
+     * returns to its normal Wi-Fi, and show the Connect screen in its idle state. Nothing starts again by itself: the
+     * network goes to Idle, which ends the viewer and clears the reconnect rule's "viewer was showing" memory, so a
+     * later loss is not asked for. The next Connect tap is a fresh connect. The app stays in front, so there is no
+     * hold timer.
+     */
+    fun leaveViewer() {
+        releaseNetwork()
+    }
+
     private fun releaseNetwork() {
         mockNetwork.value = null
         connection.release()
