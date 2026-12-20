@@ -168,12 +168,23 @@ class ViewerViewModel(
     }.stateIn(scope, SharingStarted.Eagerly, NetworkView(connection.state.value, viewerShown = false))
 
     /**
-     * True once the link has been reconnecting (see [connectionQuality]) for [connectionLostAfter] without a break.
-     * Any other quality, such as streaming again, cancels the wait and clears it, so the next outage starts a fresh one.
+     * True once the viewer has been waiting for the link for [connectionLostAfter] without a break. An outage runs from
+     * the first moment the link stops streaming while the viewer is kept, through every state in between (a lost or
+     * searching network, a rejoined network whose session has not started yet, a session that is connecting,
+     * reconnecting or failed), until frames return. Only a real end of the wait clears it: streaming again, the viewer
+     * being left (the network going idle or unavailable), the app leaving the screen, or a VPN or missing permission
+     * taking the viewer's place with the Connect screen. The next outage then starts a fresh wait.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val connectionLost: StateFlow<Boolean> = combine(networkView, sessionState) { view, session ->
-        connectionQuality(view.network, session) == ConnectionQuality.Reconnecting
+    private val connectionLost: StateFlow<Boolean> = combine(
+        networkView,
+        sessionState,
+        foreground,
+        vpnBlocked,
+        reconnectDeclined,
+    ) { view, session, foreground, vpn, declined ->
+        foreground && view.viewerShown && !vpn && !declined &&
+            connectionQuality(view.network, session) != ConnectionQuality.Streaming
     }.distinctUntilChanged().transformLatest { reconnecting ->
         emit(false)
         if (reconnecting) {
