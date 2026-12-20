@@ -8,7 +8,11 @@ import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.AP
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.aldis.endope.EndopeApplication
+import dev.aldis.endope.protocol.Accel
+import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.SessionState
+import dev.aldis.endope.settings.SettingsStore
+import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
@@ -52,6 +56,10 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property decodeFailures frames that arrived but did not decode and were skipped.
  * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
  * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
+ * @property battery the scope's last battery status in this session, or null before the first.
+ * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
+ * @property framesDropped frames the session gave up on since it started.
+ * @property settings the stored settings; the store is the source of truth, so this follows it.
  */
 data class ViewerUiState(
     val network: ScopeNetwork,
@@ -61,12 +69,22 @@ data class ViewerUiState(
     val decodeFailures: Long = 0,
     val vpnBlocked: Boolean = false,
     val keepViewer: Boolean = false,
+    val battery: Battery? = null,
+    val accel: Accel? = null,
+    val framesDropped: Long = 0,
+    val settings: ViewerSettings = ViewerSettings(),
 )
 
 /** The network state with whether the viewer has been showing: set on Connected, cleared when the request fails. */
 private data class NetworkView(val network: ScopeNetwork, val viewerShown: Boolean)
 
-private data class Picture(val frame: ImageBitmap? = null, val framesPerSecond: Double = 0.0)
+/** What the session has produced so far; [accel] belongs to [frame], so they change together. */
+private data class Picture(
+    val frame: ImageBitmap? = null,
+    val accel: Accel? = null,
+    val framesPerSecond: Double = 0.0,
+    val framesDropped: Long = 0,
+)
 
 /**
  * Owns the scope session for the viewer. It survives configuration changes, so rotating the phone keeps the session
@@ -76,12 +94,16 @@ private data class Picture(val frame: ImageBitmap? = null, val framesPerSecond: 
  * foreground flag and the session follows, stopping with its sockets closed before the next one starts. A session
  * that fails is started again after a pause, except when a VPN is the cause, which waits for the user.
  *
+ * The scope's LED follows [ViewerSettings.lightOn]: sent each time the session starts streaming, then on each change.
+ * [updateSettings] goes through [settingsStore], and the UI state shows what the store holds.
+ *
  * @param scope where all of this runs. Its failures must not crash the app, so give it an exception handler.
  */
 class ViewerViewModel(
     private val connection: ScopeConnection,
     private val sessions: SessionFactory,
     private val pictures: PictureSource,
+    private val settingsStore: SettingsStore,
     private val activeNetwork: () -> Network?,
     private val log: (String, Throwable?) -> Unit,
     private val scope: CoroutineScope,
@@ -92,6 +114,7 @@ class ViewerViewModel(
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
     private val picture = MutableStateFlow(Picture())
     private val vpnBlocked = MutableStateFlow(false)
+    private val battery = MutableStateFlow<Battery?>(null)
 
     /** The decoder's failure count when this run began, so an earlier run's failures do not count against this one. */
     private val failuresBefore = MutableStateFlow(0L)
@@ -130,9 +153,11 @@ class ViewerViewModel(
         networkView,
         sessionState,
         picture,
-        combine(vpnBlocked, reconnectDeclined) { vpn, declined -> vpn to declined },
-        combine(pictures.failures, failuresBefore) { failures, before -> failures - before },
-    ) { view, session, picture, (vpn, declined), failures ->
+        combine(vpnBlocked, reconnectDeclined, battery) { vpn, declined, battery -> Triple(vpn, declined, battery) },
+        combine(pictures.failures, failuresBefore, settingsStore.settings) { failures, before, settings ->
+            (failures - before) to settings
+        },
+    ) { view, session, picture, (vpn, declined, battery), (failures, settings) ->
         ViewerUiState(
             network = view.network,
             session = session,
@@ -141,6 +166,10 @@ class ViewerViewModel(
             decodeFailures = failures,
             vpnBlocked = vpn,
             keepViewer = view.viewerShown && !vpn && !declined,
+            battery = battery,
+            accel = picture.accel,
+            framesDropped = picture.framesDropped,
+            settings = settings,
         )
     }.stateIn(
         scope,
@@ -203,6 +232,19 @@ class ViewerViewModel(
         val missing = connection.missingPermissions()
         if (missing.isEmpty()) connection.connect()
         return missing
+    }
+
+    /** Stores the result of [transform] on the current settings. The UI state changes when the store has them. */
+    fun updateSettings(transform: (ViewerSettings) -> ViewerSettings) {
+        scope.launch {
+            try {
+                settingsStore.update(transform)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("Saving the settings failed", e)
+            }
+        }
     }
 
     /** The user answered the permission prompt; the connector reports a denial as its own state. */
@@ -312,14 +354,22 @@ class ViewerViewModel(
                     }
                 }
                 launch {
-                    session.stats.collect { stats -> picture.update { it.copy(framesPerSecond = stats.framesPerSecond) } }
+                    session.stats.collect { stats ->
+                        picture.update {
+                            it.copy(framesPerSecond = stats.framesPerSecond, framesDropped = stats.framesDropped)
+                        }
+                    }
                 }
+                launch { session.battery.collect { battery.value = it } }
                 launch {
                     // The session's frames drop the oldest when this is slow, so a slow decode skips pictures.
                     session.frames.collect { received ->
-                        pictures.decode(received)?.let { decoded -> picture.update { it.copy(frame = decoded) } }
+                        pictures.decode(received)?.let { decoded ->
+                            picture.update { it.copy(frame = decoded, accel = received.accel) }
+                        }
                     }
                 }
+                launch { keepLedAsSet(session) }
                 awaitCancellation()
             } finally {
                 withContext(NonCancellable) {
@@ -331,6 +381,32 @@ class ViewerViewModel(
         }
     }
 
+    /**
+     * Sends the LED setting to [session] on every entry into Streaming, including a return to it from Reconnecting or
+     * Failed (a scope that restarted has its LED at full again), and on every change of the setting while streaming.
+     * It does not repeat a value while the session stays Streaming. A change made while the session is not streaming
+     * waits for the next entry into Streaming. A failure is logged and never ends the session; the next change or
+     * entry into Streaming tries again.
+     */
+    private suspend fun keepLedAsSet(session: ViewerSession) {
+        combine(
+            session.state.map { it == SessionState.Streaming },
+            settingsStore.settings.map { it.lightOn }.distinctUntilChanged(),
+        ) { streaming, lightOn -> lightOn.takeIf { streaming } }
+            .collect { wanted ->
+                if (wanted == null) return@collect
+                val acknowledged = try {
+                    session.setLed(wanted)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    log("Setting the scope's LED failed", e)
+                    return@collect
+                }
+                if (!acknowledged) log("The scope did not acknowledge the LED setting", null)
+            }
+    }
+
     companion object {
         val Factory = viewModelFactory {
             initializer {
@@ -340,6 +416,7 @@ class ViewerViewModel(
                     connection = container.connection,
                     sessions = container.sessions,
                     pictures = BitmapPictureSource(),
+                    settingsStore = container.settings,
                     activeNetwork = container::activeNetwork,
                     log = { message, error -> Log.w("ViewerViewModel", message, error) },
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + handler),

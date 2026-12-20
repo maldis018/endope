@@ -3,6 +3,7 @@ package dev.aldis.endope.viewer
 import android.net.Network
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.CameraAddress
 import dev.aldis.endope.protocol.Frame
 import dev.aldis.endope.protocol.ScopeSession
@@ -42,9 +43,15 @@ interface ViewerSession {
     val stats: StateFlow<SessionStats>
     val frames: Flow<Frame>
 
+    /** The last battery status of this session, or null before the first. */
+    val battery: StateFlow<Battery?>
+
     fun start()
 
     suspend fun stop()
+
+    /** Turns the scope's LED on or off. False when the scope did not acknowledge or the session is not running. */
+    suspend fun setLed(on: Boolean): Boolean
 }
 
 /** Makes sessions for a network; [scope] is the scope the session's coroutines run in. */
@@ -78,16 +85,24 @@ class ScopeViewerSession(private val session: ScopeSession) : ViewerSession {
     override val state get() = session.state
     override val stats get() = session.stats
     override val frames get() = session.frames
+    override val battery get() = session.battery
 
     override fun start() = session.start()
 
     override suspend fun stop() = session.stop()
+
+    override suspend fun setLed(on: Boolean) = session.setLed(on)
 }
 
-/** Sessions on the real network: sockets bound to the Wi-Fi network, default timings, LED on at connect. */
+/**
+ * Sessions on the real network: sockets bound to the Wi-Fi network, default timings. The session does not turn the LED
+ * on at connect: the view model sends the LED setting whenever the session streams, so a scope set to dark stays dark.
+ */
 class ScopeSessionFactory : SessionFactory {
     override fun create(network: Network, address: CameraAddress, scope: CoroutineScope): ViewerSession =
-        ScopeViewerSession(ScopeSession(SessionConfig(address = address), network.scopeSocketFactory(), scope))
+        ScopeViewerSession(
+            ScopeSession(SessionConfig(address = address, ledOnConnect = false), network.scopeSocketFactory(), scope),
+        )
 }
 
 class BitmapPictureSource(private val decoder: FrameDecoder = FrameDecoder()) : PictureSource {

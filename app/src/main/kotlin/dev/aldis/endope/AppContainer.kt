@@ -3,6 +3,8 @@ package dev.aldis.endope
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import dev.aldis.endope.settings.DataStoreSettingsStore
+import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.viewer.ScopeConnection
 import dev.aldis.endope.viewer.ScopeSessionFactory
 import dev.aldis.endope.viewer.SessionFactory
@@ -21,6 +23,9 @@ class AppContainer(context: Context) {
 
     /** Makes the sessions that talk to the camera over that network. */
     val sessions: SessionFactory = ScopeSessionFactory()
+
+    /** The viewer's stored settings. One instance: two DataStores on the same file fail. */
+    val settings: SettingsStore by lazy { DataStoreSettingsStore(appContext) }
 
     /**
      * The network the phone is using right now, or null when it has none. Only debug builds use it, to reach a mock
