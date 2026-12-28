@@ -21,6 +21,7 @@ import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
@@ -179,7 +180,7 @@ private class FakeSettingsStore(initial: ViewerSettings = ViewerSettings()) : Se
     }
 }
 
-private fun frame(id: Int = 0, accel: Accel? = null) = Frame(ByteArray(0), accel, id, 0L)
+private fun frame(id: Int = 0, accel: Accel? = null, jpeg: ByteArray = ByteArray(0)) = Frame(jpeg, accel, id, 0L)
 
 private val SCOPE_WIFI = ScopeNetwork.Connected(NET, "Suear-1234")
 
@@ -683,6 +684,33 @@ class ViewerViewModelTest {
 
         assertSame(pictures.decoded, vm.uiState.value.frame)
     }
+
+    @Test
+    fun `the latest JPEG is that of the picture shown, is kept over a frame that does not decode and ends with the session`() =
+        runTest {
+            val vm = streamingViewModel()
+            assertNull(vm.latestJpeg(), "nothing to save before the first frame")
+
+            sessions.created[0].frames.emit(frame(1, jpeg = byteArrayOf(1, 2)))
+            runCurrent()
+            assertContentEquals(byteArrayOf(1, 2), vm.latestJpeg())
+            sessions.created[0].frames.emit(frame(2, jpeg = byteArrayOf(3)))
+            runCurrent()
+            assertContentEquals(byteArrayOf(3), vm.latestJpeg(), "the newest frame wins")
+
+            pictures.undecodableFrameId = 4
+            sessions.created[0].frames.emit(frame(4, jpeg = byteArrayOf(9, 9)))
+            runCurrent()
+            assertContentEquals(byteArrayOf(3), vm.latestJpeg(), "a frame that is not shown is not the one saved")
+
+            connection.state.value = ScopeNetwork.Lost
+            runCurrent()
+            assertContentEquals(byteArrayOf(3), vm.latestJpeg(), "the last picture stays up, so it can still be saved")
+
+            connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+            runCurrent()
+            assertNull(vm.latestJpeg(), "a new session starts without the old picture")
+        }
 
     @Test
     fun `after the app declined to ask for a lost network a later loss is asked for again once permitted`() = runTest {

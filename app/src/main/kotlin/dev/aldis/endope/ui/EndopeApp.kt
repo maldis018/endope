@@ -39,6 +39,11 @@ fun EndopeApp(viewModel: ViewerViewModel, modifier: Modifier = Modifier) {
             },
             modifier = modifier,
         )
-        ScreenChoice.Viewer -> ViewerScreen(state, modifier, onSettingsChange = viewModel::updateSettings)
+        ScreenChoice.Viewer -> ViewerScreen(
+            state,
+            modifier,
+            onSettingsChange = viewModel::updateSettings,
+            latestJpeg = viewModel::latestJpeg,
+        )
     }
 }
