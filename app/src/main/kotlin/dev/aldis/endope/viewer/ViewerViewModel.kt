@@ -85,9 +85,10 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property decodeFailures frames that arrived but did not decode and were skipped.
  * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
  * @property connectionLost the viewer has been kept up without the link streaming for [CONNECTION_LOST_AFTER]:
- * the network lost, searched for or rejoined, or the session not yet started, connecting, reconnecting or failed, all
- * counted as one outage from its first moment. It is not set while the app is off screen or a VPN or missing permission
- * has the Connect screen up. The app still keeps trying, and streaming again clears it at once.
+ * the network lost, searched for or rejoined, the session not yet started, connecting, reconnecting or failed, or a
+ * streaming session whose picture went [frameStale], all counted as one outage from its first moment. It is not set
+ * while the app is off screen, a VPN or missing permission has the Connect screen up, or the Wi-Fi off page is up
+ * (the wait starts again when Wi-Fi returns). The app still keeps trying, and frames returning clear it at once.
  * @property frameStale the picture shown is older than [FRAME_STALE_AFTER], whatever the session still says. False
  * while there is no picture yet. The status (dot, battery, chip, readout) and the shutter follow it as they follow
  * a reconnecting session.
@@ -408,7 +409,11 @@ class ViewerViewModel(
     /** The user answered the permission prompt; the connector reports a denial as its own state. */
     fun onPermissionsAnswered() = connection.connect()
 
-    /** The app is on screen: use the scope's Wi-Fi if the phone is already on it, and run the session if it is up. */
+    /**
+     * The app is on screen: use the scope's Wi-Fi if the phone is already on it, and run the session if it is up. Not
+     * when the user left with Back and has not tapped Connect since ([userLeft]): then it only looks whether the phone
+     * is still on the scope's Wi-Fi, to say so on the Connect screen.
+     */
     fun onStart() {
         releaseJob?.cancel()
         releaseJob = null
