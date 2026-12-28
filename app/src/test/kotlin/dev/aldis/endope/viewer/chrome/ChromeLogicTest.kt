@@ -44,6 +44,22 @@ class ConnectionQualityTest {
     }
 
     @Test
+    fun `a streaming session over a stale picture is amber, and lost once the flag says so`() {
+        assertEquals(ConnectionQuality.Reconnecting, connectionQuality(connected(), SessionState.Streaming, frameStale = true))
+        assertEquals(
+            ConnectionQuality.Lost,
+            connectionQuality(connected(), SessionState.Streaming, connectionLost = true, frameStale = true),
+        )
+    }
+
+    @Test
+    fun `a stale picture changes nothing for a session that is not streaming`() {
+        assertEquals(ConnectionQuality.Reconnecting, connectionQuality(connected(), SessionState.Reconnecting, frameStale = true))
+        assertEquals(ConnectionQuality.Down, connectionQuality(connected(), SessionState.Idle, frameStale = true))
+        assertEquals(ConnectionQuality.Down, connectionQuality(ScopeNetwork.Idle, SessionState.Streaming, frameStale = true))
+    }
+
+    @Test
     fun `a stopped session on a connected network is grey`() {
         assertEquals(ConnectionQuality.Down, connectionQuality(connected(), SessionState.Idle))
     }
@@ -93,17 +109,6 @@ class StatusChipTest {
     @Test
     fun `a lost link keeps the stale picture dimmed`() {
         assertTrue(isPictureDimmed(ConnectionQuality.Lost))
-    }
-}
-
-class PictureIsCurrentTest {
-    @Test
-    fun `only a streaming link with a recent picture is current`() {
-        assertTrue(pictureIsCurrent(ConnectionQuality.Streaming, frameStale = false))
-        assertFalse(pictureIsCurrent(ConnectionQuality.Streaming, frameStale = true), "the camera went quiet")
-        assertFalse(pictureIsCurrent(ConnectionQuality.Reconnecting, frameStale = false))
-        assertFalse(pictureIsCurrent(ConnectionQuality.Lost, frameStale = false))
-        assertFalse(pictureIsCurrent(ConnectionQuality.Down, frameStale = false))
     }
 }
 

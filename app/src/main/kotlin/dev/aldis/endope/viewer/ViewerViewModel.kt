@@ -15,7 +15,6 @@ import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.viewer.chrome.ConnectionQuality
 import dev.aldis.endope.viewer.chrome.connectionQuality
-import dev.aldis.endope.viewer.chrome.pictureIsCurrent
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
@@ -78,9 +77,9 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * the network lost, searched for or rejoined, or the session not yet started, connecting, reconnecting or failed, all
  * counted as one outage from its first moment. It is not set while the app is off screen or a VPN or missing permission
  * has the Connect screen up. The app still keeps trying, and streaming again clears it at once.
- * @property frameStale no new picture has been shown for [FRAME_STALE_AFTER], whatever the session still says. It is
- * false for the first [FRAME_STALE_AFTER] after the view model starts or a session begins, whether or not a picture
- * has been shown yet; callers that need a picture check for one separately (the shutter does).
+ * @property frameStale the picture shown is older than [FRAME_STALE_AFTER], whatever the session still says. False
+ * while there is no picture yet. The status (dot, battery, chip, readout) and the shutter follow it as they follow
+ * a reconnecting session.
  * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
  * @property battery the scope's last battery status in this session, or null before the first.
  * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
@@ -187,8 +186,26 @@ class ViewerViewModel(
     }.stateIn(scope, SharingStarted.Eagerly, NetworkView(connection.state.value, viewerShown = false))
 
     /**
+     * True when the picture on screen is older than [frameStaleAfter]: no new one was shown for that long. Every picture
+     * shown clears it and restarts the wait, so it is the frame timing itself, and not the session's slower silence
+     * timeout, that says the picture is frozen. False while there is no picture yet, since there is nothing to be
+     * stale. [connectionQuality] treats a stale picture on a streaming session as reconnecting, so the whole status
+     * follows it.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val frameStale: StateFlow<Boolean> = picture.map { it.shown }.distinctUntilChanged().transformLatest { shown ->
+        emit(false)
+        if (shown > 0) {
+            delay(frameStaleAfter)
+            emit(true)
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
+    /**
      * True once the viewer has been waiting for the link for [connectionLostAfter] without a break. An outage runs from
-     * the first moment the link stops streaming while the viewer is kept, through every state in between (a lost or
+     * the first moment the status stops being Live while the viewer is kept, which for a camera that goes quiet is the
+     * moment its picture turns stale ([frameStaleAfter] after the last one, well before the session notices), through
+     * every state in between (a lost or
      * searching network, a rejoined network whose session has not started yet, a session that is connecting,
      * reconnecting or failed), until frames return. Only a real end of the wait clears it: streaming again, the viewer
      * being left (the network going idle or unavailable), the app leaving the screen, or a VPN or missing permission
@@ -198,29 +215,19 @@ class ViewerViewModel(
     private val connectionLost: StateFlow<Boolean> = combine(
         networkView,
         sessionState,
-        foreground,
-        vpnBlocked,
-        reconnectDeclined,
-    ) { view, session, foreground, vpn, declined ->
-        foreground && view.viewerShown && !vpn && !declined &&
-            connectionQuality(view.network, session) != ConnectionQuality.Streaming
+        frameStale,
+        combine(foreground, vpnBlocked, reconnectDeclined) { foreground, vpn, declined ->
+            foreground && !vpn && !declined
+        },
+    ) { view, session, stale, viewerWanted ->
+        viewerWanted && view.viewerShown &&
+            connectionQuality(view.network, session, frameStale = stale) != ConnectionQuality.Streaming
     }.distinctUntilChanged().transformLatest { reconnecting ->
         emit(false)
         if (reconnecting) {
             delay(connectionLostAfter)
             emit(true)
         }
-    }.stateIn(scope, SharingStarted.Eagerly, false)
-
-    /**
-     * True when no new picture was shown for [frameStaleAfter]. Every picture shown clears it and restarts the wait, so
-     * it is the frame timing itself, and not the session's slower silence timeout, that says the picture is frozen.
-     */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private val frameStale: StateFlow<Boolean> = picture.map { it.shown }.distinctUntilChanged().transformLatest {
-        emit(false)
-        delay(frameStaleAfter)
-        emit(true)
     }.stateIn(scope, SharingStarted.Eagerly, false)
 
     private var releaseJob: Job? = null
@@ -348,8 +355,8 @@ class ViewerViewModel(
      */
     fun isPictureCurrent(): Boolean {
         val state = uiState.value
-        val quality = connectionQuality(state.network, state.session, state.connectionLost)
-        return pictureIsCurrent(quality, state.frameStale)
+        val quality = connectionQuality(state.network, state.session, state.connectionLost, state.frameStale)
+        return quality == ConnectionQuality.Streaming
     }
 
     /** The user answered the permission prompt; the connector reports a denial as its own state. */

@@ -21,6 +21,8 @@ enum class ConnectionQuality { Streaming, Reconnecting, Lost, Down }
  * starts a failed session again after a pause, and a failure that retrying cannot fix (a VPN) leaves the viewer for the
  * Connect screen. Nothing running is grey.
  *
+ * A streaming session whose picture went [frameStale] reads as reconnecting, as the session will moments later.
+ *
  * When [connectionLost] says the amber state has lasted too long (the view model times it), it is [ConnectionQuality.Lost]
  * instead. The flag changes nothing else: a streaming or stopped link is never lost.
  */
@@ -28,10 +30,14 @@ fun connectionQuality(
     network: ScopeNetwork,
     session: SessionState,
     connectionLost: Boolean = false,
+    frameStale: Boolean = false,
 ): ConnectionQuality {
     val quality = when (network) {
         is ScopeNetwork.Connected -> when (session) {
-            SessionState.Streaming -> ConnectionQuality.Streaming
+            // A session that still says streaming over a picture that stopped changing is already being lost: the
+            // session only notices after its own, longer silence timeout.
+            SessionState.Streaming ->
+                if (frameStale) ConnectionQuality.Reconnecting else ConnectionQuality.Streaming
             SessionState.Connecting, SessionState.Reconnecting, is SessionState.Failed -> ConnectionQuality.Reconnecting
             SessionState.Idle -> ConnectionQuality.Down
         }
@@ -58,13 +64,6 @@ fun statusChipFor(quality: ConnectionQuality, hasPicture: Boolean): StatusChip? 
 /** Whether the last picture is shown dimmed: while the link is being won back, so the stale frame reads as stale. */
 fun isPictureDimmed(quality: ConnectionQuality): Boolean =
     quality == ConnectionQuality.Reconnecting || quality == ConnectionQuality.Lost
-
-/**
- * Whether the picture on screen is current enough to save: the link streams and a new picture arrived recently. The
- * session takes seconds to notice a silent camera, so [frameStale] covers that gap.
- */
-fun pictureIsCurrent(quality: ConnectionQuality, frameStale: Boolean): Boolean =
-    quality == ConnectionQuality.Streaming && !frameStale
 
 /**
  * The battery to show: the last reading while the link is up, unknown while it is being won back or is lost, since a

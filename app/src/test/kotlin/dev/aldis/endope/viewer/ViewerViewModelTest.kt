@@ -19,6 +19,8 @@ import dev.aldis.endope.protocol.SessionStats
 import dev.aldis.endope.protocol.SocketFactory
 import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.viewer.chrome.ConnectionQuality
+import dev.aldis.endope.viewer.chrome.connectionQuality
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -1528,5 +1530,62 @@ class ViewerViewModelTest {
         session.state.value = SessionState.Reconnecting
         runCurrent()
         assertFalse(vm.isPictureCurrent(), "the link is no longer streaming")
+    }
+
+    private fun ViewerUiState.quality() = connectionQuality(network, session, connectionLost, frameStale)
+
+    @Test
+    fun `the status follows a stale picture while the session still says streaming, and returns to live with frames`() =
+        runTest {
+            val vm = streamingViewModel()
+            sessions.created[0].frames.emit(frame(1))
+            runCurrent()
+            assertEquals(ConnectionQuality.Streaming, vm.uiState.value.quality())
+
+            passTime(2.seconds)
+            assertEquals(SessionState.Streaming, vm.uiState.value.session, "the session has not noticed yet")
+            assertEquals(ConnectionQuality.Reconnecting, vm.uiState.value.quality())
+
+            sessions.created[0].frames.emit(frame(2))
+            runCurrent()
+            assertEquals(ConnectionQuality.Streaming, vm.uiState.value.quality())
+        }
+
+    @Test
+    fun `the 30 seconds of connection lost start at the stale point when the camera goes quiet`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+
+        passTime(2.seconds + 30.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.connectionLost, "29.999 seconds after the picture turned stale")
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.connectionLost, "30 seconds after the picture turned stale")
+        assertEquals(ConnectionQuality.Lost, vm.uiState.value.quality())
+    }
+
+    @Test
+    fun `the stale point and the session noticing are one outage, not two`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        passTime(10.seconds)
+        sessions.created[0].state.value = SessionState.Reconnecting
+
+        passTime(22.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.connectionLost, "31.999 seconds after the picture")
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.connectionLost, "32 seconds after the picture, 30 after it turned stale")
+    }
+
+    @Test
+    fun `a streaming session that never showed a picture is neither stale nor lost`() = runTest {
+        val vm = streamingViewModel()
+
+        passTime(120.seconds)
+
+        assertFalse(vm.uiState.value.frameStale)
+        assertFalse(vm.uiState.value.connectionLost)
     }
 }

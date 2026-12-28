@@ -56,7 +56,6 @@ import dev.aldis.endope.viewer.chrome.connectionQuality
 import dev.aldis.endope.viewer.chrome.isPictureDimmed
 import dev.aldis.endope.viewer.chrome.keepScreenOnFor
 import dev.aldis.endope.viewer.chrome.lowBatteryStep
-import dev.aldis.endope.viewer.chrome.pictureIsCurrent
 import dev.aldis.endope.viewer.chrome.statusChipFor
 import dev.aldis.endope.viewer.chrome.viewerLayoutFor
 import dev.aldis.endope.viewer.picture.ScopePicture
@@ -97,7 +96,7 @@ fun ViewerScreen(
 ) {
     LightSystemBarIcons()
     KeepScreenOn(keepScreenOnFor(state.session, state.settings))
-    val quality = connectionQuality(state.network, state.session, state.connectionLost)
+    val quality = connectionQuality(state.network, state.session, state.connectionLost, state.frameStale)
     // A reading from before an outage says nothing about the scope now.
     val battery = batteryWhileLinked(state.battery, quality)
     var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -175,7 +174,7 @@ fun ViewerScreen(
         SnapshotFlash(cameraState.shots)
         // A stale picture, kept up while the link is being won back or after the camera went quiet, must not be saved
         // as if it were current.
-        val live = pictureIsCurrent(quality, state.frameStale)
+        val live = quality == ConnectionQuality.Streaming
         val controls = @Composable { modifier: Modifier ->
             SnapshotControls(
                 shutterEnabled = shutterEnabled(
@@ -256,7 +255,14 @@ private fun KeepScreenOn(keepOn: Boolean) {
 @Composable
 private fun readoutText(state: ViewerUiState): String {
     val label = when (
-        readoutLabel(state.network, state.session, state.frame != null, state.decodeFailures, state.connectionLost)
+        readoutLabel(
+            state.network,
+            state.session,
+            state.frame != null,
+            state.decodeFailures,
+            state.connectionLost,
+            state.frameStale,
+        )
     ) {
         ReadoutLabel.Connecting -> stringResource(R.string.viewer_state_connecting)
         ReadoutLabel.Live -> stringResource(R.string.viewer_state_live)

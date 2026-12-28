@@ -64,6 +64,16 @@ class ViewerStatusTest {
     }
 
     @Test
+    fun `a streaming session over a stale picture reads as reconnecting`() {
+        val net = connected()
+        assertEquals(ReadoutLabel.Reconnecting, readoutLabel(net, SessionState.Streaming, true, 0, frameStale = true))
+        assertEquals(ReadoutLabel.Live, readoutLabel(net, SessionState.Streaming, true, 0, frameStale = false))
+        assertEquals(ReadoutLabel.Stopped, readoutLabel(net, SessionState.Idle, true, 0, frameStale = true))
+        assertEquals(ReadoutLabel.Failed, readoutLabel(net, SessionState.Failed("x"), true, 0, frameStale = true))
+        assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(net, SessionState.Streaming, true, 0, true, true))
+    }
+
+    @Test
     fun `a lost connection replaces the connecting and reconnecting words and nothing else`() {
         val net = connected()
         assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(net, SessionState.Reconnecting, true, 0, true))

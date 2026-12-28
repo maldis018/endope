@@ -55,6 +55,8 @@ enum class ReadoutLabel { Connecting, Live, Reconnecting, ConnectionLost, Stoppe
  * The state word for the readout. Without a network the viewer is waiting for it to come back. Frames that arrive but
  * never decode would otherwise read as a healthy stream over a black screen, so they get their own word.
  *
+ * A streaming session whose picture went [frameStale] reads as reconnecting, as the session will moments later.
+ *
  * Once the view model says the connection is [connectionLost] (the link has been won back for too long), the words for
  * connecting and reconnecting become [ReadoutLabel.ConnectionLost]; a failure keeps its own word, which has the reason.
  */
@@ -64,7 +66,8 @@ fun readoutLabel(
     hasPicture: Boolean,
     decodeFailures: Long,
     connectionLost: Boolean = false,
-): ReadoutLabel = readoutLabelBeforeLoss(network, session, hasPicture, decodeFailures).let { label ->
+    frameStale: Boolean = false,
+): ReadoutLabel = readoutLabelBeforeLoss(network, session, hasPicture, decodeFailures, frameStale).let { label ->
     val winningBack = label == ReadoutLabel.Connecting || label == ReadoutLabel.Reconnecting
     if (connectionLost && winningBack) ReadoutLabel.ConnectionLost else label
 }
@@ -74,9 +77,11 @@ private fun readoutLabelBeforeLoss(
     session: SessionState,
     hasPicture: Boolean,
     decodeFailures: Long,
+    frameStale: Boolean,
 ): ReadoutLabel = when {
     network !is ScopeNetwork.Connected -> ReadoutLabel.Reconnecting
     session == SessionState.Streaming && !hasPicture && decodeFailures > 0 -> ReadoutLabel.CannotDecode
+    session == SessionState.Streaming && frameStale -> ReadoutLabel.Reconnecting
     else -> when (session) {
         SessionState.Idle -> ReadoutLabel.Stopped
         SessionState.Connecting -> ReadoutLabel.Connecting
