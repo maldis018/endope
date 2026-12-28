@@ -87,9 +87,13 @@ private class FakeConnection : ScopeConnection {
     }
 
     var scopeCheckDelay = 0.seconds
+    var scopeChecks = 0
+    var scopeCheckFailure: Exception? = null
 
     override suspend fun isCurrentWifiScope(address: CameraAddress): Boolean {
+        scopeChecks++
         delay(scopeCheckDelay)
+        scopeCheckFailure?.let { throw it }
         return scopeOnCurrentWifi
     }
 
@@ -1605,7 +1609,7 @@ class ViewerViewModelTest {
         runCurrent()
         assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen(), "the cold launch uses the scope's Wi-Fi")
         vm.leaveViewer()
-        runCurrent()
+        passTime(SCOPE_WIFI_SETTLE + 100.milliseconds)
         return vm
     }
 
@@ -1679,7 +1683,7 @@ class ViewerViewModelTest {
     }
 
     @Test
-    fun `a Connect tap that lands before the Wi-Fi check answers is not undone by the answer`() = runTest {
+    fun `a Connect tap that lands while the Wi-Fi check is in flight is not undone by its answer`() = runTest {
         connection.releaseGoesIdle = true
         connection.scopeOnCurrentWifi = true
         connection.scopeCheckDelay = 200.milliseconds
@@ -1687,11 +1691,105 @@ class ViewerViewModelTest {
         vm.onStart()
         runCurrent()
         vm.leaveViewer()
+        passTime(SCOPE_WIFI_SETTLE + 100.milliseconds)
+        assertEquals(1, connection.scopeChecks, "the check is on its way")
 
         vm.onConnectTapped()
-        advanceTimeBy(500.milliseconds)
-        runCurrent()
+        passTime(10.seconds)
 
         assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(1, connection.scopeChecks, "and nothing asks again once Connect was tapped")
+    }
+
+    @Test
+    fun `the notice waits for the settle time and is never shown for a network that goes away by itself`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        vm.leaveViewer()
+        passTime(SCOPE_WIFI_SETTLE - 100.milliseconds)
+        assertEquals(0, connection.scopeChecks, "the network the app asked for may still be going")
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+
+        connection.scopeOnCurrentWifi = false
+        passTime(10.seconds)
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(1, connection.scopeChecks, "a no ends the asking")
+    }
+
+    @Test
+    fun `the notice clears by itself when the phone leaves the scope's Wi-Fi while the app stays in front`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+        assertTrue(vm.uiState.value.stillOnScopeWifi)
+
+        passTime(SCOPE_WIFI_RECHECK * 3)
+        assertTrue(vm.uiState.value.stillOnScopeWifi, "still on it, still told so")
+
+        connection.scopeOnCurrentWifi = false
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `the Wi-Fi is not asked about while the app is off screen`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+
+        vm.onStop(changingConfigurations = false)
+        val checks = connection.scopeChecks
+        passTime(60.seconds)
+
+        assertEquals(checks, connection.scopeChecks)
+    }
+
+    @Test
+    fun `a failing Wi-Fi check is logged and the notice stays off`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        connection.scopeCheckFailure = java.net.SocketException("bind failed")
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+
+        vm.leaveViewer()
+        passTime(10.seconds)
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertTrue("Looking for the scope on the current Wi-Fi failed" in logged, "$logged")
+        assertEquals(1, connection.scopeChecks)
+    }
+
+    @Test
+    fun `leaving the mock camera's viewer never asks whether the phone is on the scope's Wi-Fi`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = FakeNetwork(7)
+        vm.onStart()
+        vm.onConnectTapped()
+        runCurrent()
+
+        vm.leaveViewer()
+        passTime(30.seconds)
+
+        assertEquals(0, connection.scopeChecks, "the mock host is not the scope")
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a restart without a stop does not leave two Wi-Fi checks running`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+        val checks = connection.scopeChecks
+
+        vm.onStop(changingConfigurations = true)
+        vm.onStart()
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertEquals(checks + 2, connection.scopeChecks, "one at the start, one a recheck later")
     }
 }

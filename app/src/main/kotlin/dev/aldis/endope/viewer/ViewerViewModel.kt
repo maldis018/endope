@@ -18,6 +18,7 @@ import dev.aldis.endope.viewer.chrome.connectionQuality
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -60,6 +61,16 @@ internal val CONNECTION_LOST_AFTER = 30.seconds
  * second, so 2 seconds is many missed frames and still short enough that a tap never saves a frozen one.
  */
 internal val FRAME_STALE_AFTER = 2.seconds
+
+/**
+ * How long after the user leaves the viewer to wait before asking whether the phone is still on the scope's Wi-Fi.
+ * Releasing the app's own request only starts Android disconnecting that network, and the scope can still answer for a
+ * moment, so an answer taken at once could name a network that is about to go.
+ */
+internal val SCOPE_WIFI_SETTLE = 1500.milliseconds
+
+/** How often the Connect screen asks again while it says the phone is still on the scope's Wi-Fi, so the notice clears by itself. */
+internal val SCOPE_WIFI_RECHECK = 3.seconds
 
 /** How long to wait before starting a session again after it failed for a reason other than a VPN. */
 private val RETRY_AFTER_FAILURE = 3.seconds
@@ -156,6 +167,8 @@ class ViewerViewModel(
     private val retryAfterFailure: Duration = RETRY_AFTER_FAILURE,
     private val connectionLostAfter: Duration = CONNECTION_LOST_AFTER,
     private val frameStaleAfter: Duration = FRAME_STALE_AFTER,
+    private val scopeWifiSettle: Duration = SCOPE_WIFI_SETTLE,
+    private val scopeWifiRecheck: Duration = SCOPE_WIFI_RECHECK,
 ) : ViewModel(scope) {
     private val foreground = MutableStateFlow(false)
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
@@ -337,6 +350,7 @@ class ViewerViewModel(
 
     private suspend fun connectFromTap(): List<String> {
         leftByUser = false
+        scopeWatch?.cancel()
         stillOnScopeWifi.value = false
         if (cameraHostOverride != null) {
             connectToMockCamera()
@@ -396,7 +410,7 @@ class ViewerViewModel(
             if (leftByUser) {
                 // The user chose to leave: only a Connect tap brings the viewer back. Look again whether the phone is
                 // still on the scope's Wi-Fi, since the user may have left it in settings meanwhile.
-                checkStillOnScopeWifi()
+                watchStillOnScopeWifi(settle = Duration.ZERO)
             } else {
                 scope.launch { connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride)) }
             }
@@ -414,6 +428,7 @@ class ViewerViewModel(
     fun onStop(changingConfigurations: Boolean) {
         if (changingConfigurations) return
         foreground.value = false
+        scopeWatch?.cancel()
         releaseJob?.cancel()
         releaseJob = scope.launch {
             delay(networkHold)
@@ -437,23 +452,39 @@ class ViewerViewModel(
         leftByUser = true
         stillOnScopeWifi.value = false
         releaseNetwork()
-        if (cameraHostOverride == null) checkStillOnScopeWifi()
+        if (cameraHostOverride == null) watchStillOnScopeWifi(settle = scopeWifiSettle)
     }
 
-    /** Sets [stillOnScopeWifi] from whether the current Wi-Fi answers as the scope, without joining it. */
-    private fun checkStillOnScopeWifi() {
-        scope.launch {
-            val on = try {
-                connection.isCurrentWifiScope(cameraAddressFor(cameraHostOverride))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                log("Looking for the scope on the current Wi-Fi failed", e)
-                false
+    private var scopeWatch: Job? = null
+
+    /**
+     * Keeps [stillOnScopeWifi] true to the phone's Wi-Fi while the Connect screen is up after the user left: waits
+     * [settle], asks whether the current Wi-Fi answers as the scope (without joining it), and while it does asks again
+     * every [scopeWifiRecheck], so a network that was only being torn down, or that the user leaves in settings, clears
+     * the notice by itself. It ends at the first "no", when Connect is tapped, and when the app leaves the screen
+     * (the next start asks again).
+     */
+    private fun watchStillOnScopeWifi(settle: Duration) {
+        scopeWatch?.cancel()
+        scopeWatch = scope.launch {
+            delay(settle)
+            while (true) {
+                val on = isOnScopeWifi()
+                stillOnScopeWifi.value = on
+                if (!on) break
+                delay(scopeWifiRecheck)
             }
-            // A Connect tap meanwhile has already taken the app back to the viewer; the answer is no longer news.
-            stillOnScopeWifi.value = on && leftByUser
         }
+    }
+
+    /** Whether the current Wi-Fi answers as the scope; false, with the error logged, when asking fails. */
+    private suspend fun isOnScopeWifi(): Boolean = try {
+        connection.isCurrentWifiScope(cameraAddressFor(cameraHostOverride))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log("Looking for the scope on the current Wi-Fi failed", e)
+        false
     }
 
     private fun releaseNetwork() {
