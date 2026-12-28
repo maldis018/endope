@@ -45,11 +45,16 @@ internal interface LinkEvents<N> {
 }
 
 /**
- * How long a connect() with the remembered access point waits for it. Such a request shows no dialog, so without a
- * limit a scope that is off or away would leave the state Searching with nothing on screen; after the limit the state
- * is Unavailable(NotFound), the access point is forgotten, and the next connect() asks with the dialog again.
+ * How long a connect() with the remembered access point waits for it. An approved pair shows no dialog, so without a
+ * limit a scope that is off or away would leave the state Searching with nothing to act on; after the limit the state
+ * is Unavailable(NotFound), and the next connect() asks with the dialog.
+ *
+ * It has to outlast Android's second scan. When the scope's network was just released (the app was restarted, or the
+ * user left with Back), Android joins a saved network at once, which aborts the request's first scan. It scans again
+ * 10 s later, and that scan takes about 10 s more: in the tablet logs of 2026-12-27 and 28 the scope was found 22 to
+ * 25 s after the request, so the earlier limit of 20 s reported a scope that was on as not found.
  */
-internal val EXACT_CONNECT_TIMEOUT: Duration = 20.seconds
+internal val EXACT_CONNECT_TIMEOUT: Duration = 35.seconds
 
 /**
  * While Lost, the reconnect request is registered afresh this often. Android's WifiNetworkFactory can drop a pending
@@ -136,7 +141,7 @@ internal data class KnownScope(val accessPoint: ScopeAccessPoint, val approved: 
  * An exact connect() that ends without a network keeps a [KnownScope.confirmed] pair (the scope was just off) but lets
  * the next connect() use the dialog once, so a different scope can still be joined. An unconfirmed pair is forgotten
  * instead and not learned again until the app restarts, since its MAC may not be the BSSID; that keeps a wrong pair
- * from costing 20 s on every connect. A reconnect after Lost that ends changes nothing about the pair: Android also
+ * from costing 35 s on every connect. A reconnect after Lost that ends changes nothing about the pair: Android also
  * ends it when the app is in the background (WifiNetworkFactory accepts specifier requests only from the foreground).
  */
 internal class ScopeLink<N : Any>(

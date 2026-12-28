@@ -8,6 +8,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 private const val NEARBY = "android.permission.NEARBY_WIFI_DEVICES"
 private const val BSSID = "44:73:07:27:a1:9f"
@@ -1033,6 +1034,21 @@ class ScopeLinkTest {
 
         assertEquals(LinkState.Unavailable(Reason.NotFound), link.state)
         assertEquals(SCOPE, platform.stored?.accessPoint)
+    }
+
+    @Test
+    fun `an exact connect outlasts a first scan cut short by Android joining another network`() {
+        val link = linkKnowingScope()
+        link.connect()
+        val request = platform.registered.single()
+
+        // Slowest find in the tablet logs of 2026-12-27 and 28: Android aborts its first scan to join a saved network,
+        // scans again 10 s later, and finds the scope 25.3 s after the request.
+        val scopeFoundAfter = 25.3.seconds
+        val limit = request.giveUpAfter
+        if (limit != null && limit < scopeFoundAfter) request.events.onUnavailable() else request.events.onAvailable(Net(1))
+
+        assertEquals(LinkState.Connected(Net(1), ssid = null), link.state)
     }
 
     @Test
