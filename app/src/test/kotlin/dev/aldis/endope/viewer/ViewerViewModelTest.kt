@@ -804,6 +804,7 @@ class ViewerViewModelTest {
         val store = ViewModelStore()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val vm = ViewerViewModel(
+            userLeft = UserLeft(),
             connection = connection,
             sessions = sessions,
             pictures = pictures,
@@ -984,6 +985,7 @@ class ViewerViewModelTest {
     fun `a save that is cancelled with the view model is not logged as a failure`() = runTest {
         val own = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         val vm = ViewerViewModel(
+            userLeft = UserLeft(),
             connection = connection,
             sessions = sessions,
             pictures = pictures,
@@ -1168,6 +1170,7 @@ class ViewerViewModelTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + handler)
         val boom = SocketFactory { throw IllegalStateException("boom") }
         val vm = ViewerViewModel(
+            userLeft = UserLeft(),
             connection = connection.apply { state.value = SCOPE_WIFI },
             sessions = { _, address, sessionScope ->
                 ScopeViewerSession(ScopeSession(SessionConfig(address = address), boom, sessionScope))
@@ -2073,6 +2076,7 @@ class ViewerWithRealLinkTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val connection = LinkConnection(platform)
         val vm = ViewerViewModel(
+            userLeft = UserLeft(),
             connection = connection,
             sessions = sessions,
             pictures = FakePictures(),

@@ -66,8 +66,9 @@ fun isPictureDimmed(quality: ConnectionQuality): Boolean =
     quality == ConnectionQuality.Reconnecting || quality == ConnectionQuality.Lost
 
 /**
- * The battery to show: the last reading while the link is up, unknown while it is being won back or is lost, since a
- * reading from before the outage says nothing about the scope now (and would arm the low-battery rule from stale data).
+ * The battery for the top bar: the last reading while the link is up, unknown while it is being won back or is lost,
+ * since a reading from before the outage says nothing about the scope now. The low-battery warning does not read this:
+ * the view model feeds it from the session's own readings, so blanking the bar never re-arms it.
  */
 fun batteryWhileLinked(battery: Battery?, quality: ConnectionQuality): Battery? = when (quality) {
     ConnectionQuality.Reconnecting, ConnectionQuality.Lost -> null

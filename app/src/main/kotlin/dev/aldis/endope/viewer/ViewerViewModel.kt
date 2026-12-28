@@ -106,7 +106,9 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * settings, which an app cannot leave); the Connect screen says so.
  * @property reconnectBlocked a lost network is not being asked for again by the app itself: a VPN is in the way, the
  * request needs a permission the user was never asked for, or the user left the viewer.
- * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
+ * @property keepViewer the viewer was showing and the network is being won back, so it stays in front during a search
+ * or a loss. While Wi-Fi is off the Wi-Fi off page shows and the viewer is forgotten; a lost network asked for again
+ * after Wi-Fi returns shows the Connect screen's Reconnecting page.
  * @property battery the scope's last battery status in this session, or null before the first.
  * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
  * @property framesDropped frames the session gave up on since it started.
@@ -190,7 +192,7 @@ class ViewerViewModel(
      * and lives as long as the process (see [UserLeft]), so it survives this view model; a cold launch starts clear
      * and may skip to the viewer, as the plan says.
      */
-    private val userLeft: UserLeft = UserLeft(),
+    private val userLeft: UserLeft,
 ) : ViewModel(scope) {
     private val foreground = MutableStateFlow(false)
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
