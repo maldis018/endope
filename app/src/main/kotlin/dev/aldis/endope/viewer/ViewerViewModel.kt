@@ -397,6 +397,11 @@ class ViewerViewModel(
             return emptyList()
         }
         if (connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride))) return emptyList()
+        if (connection.isReconnecting) {
+            // The phone is not on a scope's Wi-Fi: a tap on the lost network's page asks for it again now.
+            connection.retryReconnect()
+            return emptyList()
+        }
         val missing = connection.missingPermissions()
         if (missing.isEmpty()) connection.connect()
         return missing

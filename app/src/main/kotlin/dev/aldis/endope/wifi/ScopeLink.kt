@@ -171,11 +171,27 @@ internal class ScopeLink<N : Any>(
         }
 
     /**
-     * True while a request for the lost network is registered and re-arming itself, so nothing needs doing to get the
-     * scope back. False in every other case, including a loss that was not asked for again (an unapproved pair, a
-     * missing permission) and a request that failed to register.
+     * True while the network is Lost (or Wi-Fi is off meanwhile) and a request for it is registered and re-arming
+     * itself, so nothing needs doing to get the scope back. False in every other case: Connected again, given up, not
+     * asked for again (an unapproved pair, a missing permission), a request that failed to register, or released.
+     *
+     * It changes only together with a change of [state] that is published through `onChange`, never alone, because the
+     * screen reads it when a state arrives and nothing tells it about a change in between. A later change that drops
+     * or creates the request while the state stays the same must publish, or must carry the flag in the state.
      */
-    val isReconnecting: Boolean get() = synchronized(lock) { attempt?.reconnecting == true }
+    val isReconnecting: Boolean
+        get() = synchronized(lock) {
+            attempt?.reconnecting == true && (state == LinkState.Lost || state == WIFI_OFF)
+        }
+
+    /**
+     * An explicit retry, such as the user's tap on Try again while the lost network is being asked for: registers the
+     * request afresh at once, through the same path as the re-arm timer, instead of waiting for it. Does nothing unless
+     * [isReconnecting] and the state is Lost; the automatic connect() on a loss stays a no-op.
+     */
+    fun retryNow(): Unit = synchronized(lock) {
+        if (state == LinkState.Lost) attempt?.takeIf { it.reconnecting }?.onRearmDue()
+    }
 
     /**
      * Runs [block] with the changes of [state] held back, then publishes the state it ends in (if it changed). A
@@ -207,7 +223,7 @@ internal class ScopeLink<N : Any>(
      */
     fun connect(): Unit = synchronized(lock) {
         if (state == LinkState.Searching || state is LinkState.Connected) return
-        if (attempt?.reconnecting == true && (state == LinkState.Lost || state == WIFI_OFF)) return
+        if (isReconnecting) return
         cancelAttempt()
 
         val joined = joinedScope()

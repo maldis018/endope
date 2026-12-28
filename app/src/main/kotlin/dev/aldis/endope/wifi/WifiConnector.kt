@@ -152,6 +152,9 @@ class WifiConnector(context: Context) {
     /** True while the lost network is being asked for again (see [ScopeNetwork.Lost]); see [ScopeLink.isReconnecting]. */
     val isReconnecting: Boolean get() = link.isReconnecting
 
+    /** Registers the request for the lost network again at once; see [ScopeLink.retryNow]. */
+    fun retryReconnect() = link.retryNow()
+
     /** Unregisters callbacks and releases any requested network; state goes to Idle. Safe to call twice. */
     fun release() = link.release()
 

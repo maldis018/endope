@@ -80,8 +80,15 @@ private class FakeConnection : ScopeConnection {
 
     override fun missingPermissions() = permissions
 
-    /** True when the connector has a live request for the lost network, as the real one does for an approved pair. */
-    override var isReconnecting = true
+    /** False when the connector has no request for the lost network (an unapproved pair, a missing permission). */
+    var reconnectLive = true
+
+    override val isReconnecting get() = reconnectLive && state.value == ScopeNetwork.Lost
+    var retries = 0
+
+    override fun retryReconnect() {
+        retries++
+    }
 
     override fun connect() {
         connects++
@@ -1870,7 +1877,7 @@ class ViewerViewModelTest {
     fun `a lost network that needs a permission nobody asked for says connection lost, not reconnecting`() = runTest {
         val vm = streamingViewModel()
         connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
-        connection.isReconnecting = false
+        connection.reconnectLive = false
 
         connection.state.value = ScopeNetwork.Lost
         runCurrent()
@@ -1893,7 +1900,7 @@ class ViewerViewModelTest {
             runCurrent()
             assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), vm.uiState.value.screen(), "it is retrying")
 
-            connection.isReconnecting = false
+            connection.reconnectLive = false
             connection.state.value = ScopeNetwork.Idle
             runCurrent()
             connection.state.value = ScopeNetwork.Lost
@@ -1931,6 +1938,42 @@ class ViewerViewModelTest {
 
         assertEquals(probes + 1, connection.probes)
         assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `Try again with no scope Wi-Fi asks for the lost network again at once, and only then`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        val connects = connection.connects
+
+        vm.onConnectTapped()
+
+        assertEquals(1, connection.retries)
+        assertEquals(connects, connection.connects, "the reconnect is live, so no second request is started")
+    }
+
+    @Test
+    fun `Try again does not retry when a scope Wi-Fi was found or nothing is being retried`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        connection.scopeOnCurrentWifi = true
+        vm.onConnectTapped()
+        assertEquals(0, connection.retries, "the probe found the scope")
+
+        connection.scopeOnCurrentWifi = false
+        connection.reconnectLive = false
+        connection.state.value = ScopeNetwork.Idle
+        runCurrent()
+        val connects = connection.connects
+        vm.onConnectTapped()
+        assertEquals(0, connection.retries)
+        assertEquals(connects + 1, connection.connects, "a normal connect")
     }
 
     private fun low(percent: Int, charging: Boolean = false) = Battery(percent, charging, sensorOk = true)
@@ -2094,6 +2137,8 @@ private class LinkConnection(platform: WifiPlatform<Network>) : ScopeConnection 
     override fun missingPermissions() = link.missingPermissions()
 
     override val isReconnecting get() = link.isReconnecting
+
+    override fun retryReconnect() = link.retryNow()
 
     override fun connect() = link.connect()
 

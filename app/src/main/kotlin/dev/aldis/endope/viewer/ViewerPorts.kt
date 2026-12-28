@@ -40,6 +40,9 @@ interface ScopeConnection {
     /** True while the lost network is being asked for again by the connector itself, with nothing for the user to do. */
     val isReconnecting: Boolean
 
+    /** Registers the lost network's request again now, for a tap on Try again; does nothing unless [isReconnecting]. */
+    fun retryReconnect()
+
     fun connect()
 
     fun release()
@@ -90,6 +93,8 @@ class WifiScopeConnection(private val connector: WifiConnector) : ScopeConnectio
     override fun missingPermissions() = connector.missingPermissions()
 
     override val isReconnecting get() = connector.isReconnecting
+
+    override fun retryReconnect() = connector.retryReconnect()
 
     override fun connect() = connector.connect()
 
