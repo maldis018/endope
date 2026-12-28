@@ -650,6 +650,97 @@ class ScopeLinkTest {
     }
 
     @Test
+    fun `Wi-Fi reported on from inside the registration of the reconnect is the sticky report and starts nothing over`() {
+        val reconnect = loseConnectedScope()
+        reconnect.events.onWifiDisabled()
+        var reports = 0
+        platform.onRegister = {
+            reports++
+            it.onWifiEnabled()
+        }
+
+        reconnect.events.onWifiEnabled()
+
+        assertEquals(1, reports, "one registration, not a chain of them")
+        assertEquals(LinkState.Lost, link.state)
+        assertEquals(1, platform.live.size)
+    }
+
+    @Test
+    fun `Wi-Fi reported off from inside the registration of the reconnect after a loss shows WifiOff`() {
+        connectThroughDialog()
+        platform.onRegister = { it.onWifiDisabled() }
+
+        events().onLost(Net(1))
+
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), link.state)
+        assertEquals(1, platform.live.size)
+    }
+
+    @Test
+    fun `listeners hear one state for a loss, the one it ends in`() {
+        connectThroughDialog()
+        platform.onRegister = { it.onWifiDisabled() }
+        published.clear()
+
+        events().onLost(Net(1))
+
+        assertEquals(listOf<LinkState<Net>>(LinkState.Unavailable(Reason.WifiOff)), published)
+    }
+
+    @Test
+    fun `a lost network counts as reconnecting only while its request is registered`() {
+        connectThroughDialog()
+        assertFalse(link.isReconnecting, "connected, nothing to retry")
+
+        events().onLost(Net(1))
+        assertTrue(link.isReconnecting)
+        assertEquals(LinkState.Lost, link.state)
+
+        link.release()
+        assertFalse(link.isReconnecting)
+    }
+
+    @Test
+    fun `a loss that is not asked for again is not reconnecting`() {
+        platform.current = CurrentWifi(Net(7), "\"Suear-1b0b\"")
+        link.connect()
+
+        platform.live.single().events.onLost(Net(7))
+
+        assertEquals(LinkState.Lost, link.state)
+        assertFalse(link.isReconnecting, "an adopted network's pair is not approved")
+    }
+
+    @Test
+    fun `by the time Lost is published the reconnect is live, or known not to be`() {
+        platform.stored = KnownScope(SCOPE, approved = true, confirmed = true)
+        val seen = mutableListOf<Boolean>()
+        lateinit var observing: ScopeLink<Net>
+        observing = ScopeLink(platform, sdkInt = 36) { if (it == LinkState.Lost) seen += observing.isReconnecting }
+        observing.connect()
+        platform.live.single().events.onAvailable(Net(1))
+
+        platform.live.single().events.onLost(Net(1))
+        platform.live.single().events.onAvailable(Net(2))
+        platform.failNextRequest = IllegalStateException("too many requests")
+        platform.live.single().events.onLost(Net(2))
+
+        assertEquals(listOf(true, false), seen)
+    }
+
+    @Test
+    fun `a re-arm whose request cannot be registered gives up instead of waiting for nothing`() {
+        loseConnectedScope()
+        platform.failNextRequest = IllegalStateException("too many requests")
+
+        platform.timers.single { !it.cancelled }.fire()
+
+        assertEquals(LinkState.Unavailable(Reason.NotFound), link.state)
+        assertFalse(link.isReconnecting)
+    }
+
+    @Test
     fun `a network that turns up while the reconnect registers is not overwritten by Lost`() {
         connectThroughDialog()
         platform.onRegister = { it.onAvailable(Net(2)) }

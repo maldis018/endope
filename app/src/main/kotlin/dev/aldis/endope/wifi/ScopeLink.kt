@@ -157,14 +157,43 @@ internal class ScopeLink<N : Any>(
     /** Set when an exact connect() for a confirmed pair found nothing: the next connect() uses the dialog once. */
     private var dialogNext = false
 
+    /** Above zero while [publishAfter] runs: changes of [state] are held back and published once, at its end. */
+    private var holdPublishing = 0
+    private var publishPending = false
+
     var state: LinkState<N> = LinkState.Idle
         get() = synchronized(lock) { field }
         private set(value) {
             if (field != value) {
                 field = value
-                onChange(value)
+                if (holdPublishing > 0) publishPending = true else onChange(value)
             }
         }
+
+    /**
+     * True while a request for the lost network is registered and re-arming itself, so nothing needs doing to get the
+     * scope back. False in every other case, including a loss that was not asked for again (an unapproved pair, a
+     * missing permission) and a request that failed to register.
+     */
+    val isReconnecting: Boolean get() = synchronized(lock) { attempt?.reconnecting == true }
+
+    /**
+     * Runs [block] with the changes of [state] held back, then publishes the state it ends in (if it changed). A
+     * reconnect is registered inside it: events that arrive during registration see the new state at once, and the
+     * listener, which may react by calling connect(), only hears of it when the reconnect is live and finds it there.
+     */
+    private fun publishAfter(block: () -> Unit) {
+        holdPublishing++
+        try {
+            block()
+        } finally {
+            holdPublishing--
+            if (holdPublishing == 0 && publishPending) {
+                publishPending = false
+                onChange(state)
+            }
+        }
+    }
 
     /** See [WifiConnector.missingPermissions]. */
     fun missingPermissions(): List<String> = synchronized(lock) {
@@ -283,11 +312,13 @@ internal class ScopeLink<N : Any>(
      * request is registered afresh when Wi-Fi comes back and every [REARM_EVERY] while Lost, [rearmsLeft] more times,
      * then gives up with Unavailable(NotFound). Skipped for an unapproved pair (its request would pop up a dialog on
      * its own) and without the permission; then connect() starts over. A request that fails is logged and leaves the
-     * state Lost with no request, since this runs in a network callback where an exception would end the app.
+     * state Lost with no request, since this runs in a network callback where an exception would end the app; that is
+     * what [isReconnecting] reports as false, so the screen asks for a tap instead of promising a retry. A re-arm that
+     * fails gives up with Unavailable(NotFound). Returns whether the request is live.
      */
-    private fun reconnect(rearmsLeft: Int = MAX_REARMS) {
-        val scope = known?.takeIf { it.approved } ?: return
-        if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty()) return
+    private fun reconnect(rearmsLeft: Int = MAX_REARMS): Boolean {
+        val scope = known?.takeIf { it.approved } ?: return false
+        if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty()) return false
         cancelAttempt()
         val next =
             Attempt(joinedNetwork = null, exact = scope.accessPoint, reconnecting = true, rearmsLeft = rearmsLeft)
@@ -297,9 +328,10 @@ internal class ScopeLink<N : Any>(
         } catch (e: RuntimeException) {
             attempt = null
             log("Could not ask for the lost scope network again", e)
-            return
+            return false
         }
         next.timer = platform.schedule(REARM_EVERY) { next.onRearmDue() }
+        return true
     }
 
     /**
@@ -337,10 +369,11 @@ internal class ScopeLink<N : Any>(
         override fun onLost(network: N) = whenLive {
             val current = state
             if (current is LinkState.Connected && current.network == network) {
-                // The reconnect is live before Lost is published: a listener that reacts to Lost at once by calling
-                // connect() then finds it and leaves it alone, instead of starting a second request in its place.
-                reconnect()
-                if (state == current) state = LinkState.Lost
+                // A reconnect that is not live leaves Lost for connect() to deal with, as an unapproved pair does.
+                publishAfter {
+                    state = LinkState.Lost
+                    reconnect()
+                }
             }
         }
 
@@ -363,9 +396,10 @@ internal class ScopeLink<N : Any>(
             if (reconnecting && state == WIFI_OFF) {
                 // Cancelled first, so a reconnect skipped for a missing permission leaves connect() free to start over.
                 cancelAttempt()
-                // Live before Lost is published, as in onLost.
-                reconnect()
-                if (state == WIFI_OFF) state = LinkState.Lost
+                publishAfter {
+                    state = LinkState.Lost
+                    reconnect()
+                }
             }
         }
 
@@ -373,9 +407,8 @@ internal class ScopeLink<N : Any>(
         fun onRearmDue() = whenLive {
             if (state != LinkState.Lost) return@whenLive
             cancelAttempt()
-            if (rearmsLeft > 0) {
-                reconnect(rearmsLeft - 1)
-            } else {
+            // The budget is used up, or a fresh request could not be registered: give up, since nothing is waiting.
+            if (rearmsLeft == 0 || !reconnect(rearmsLeft - 1)) {
                 state = LinkState.Unavailable(ScopeNetwork.Reason.NotFound)
             }
         }

@@ -149,6 +149,9 @@ class WifiConnector(context: Context) {
     fun vpnBlocks(network: Network): Boolean =
         bindingRefused(network::bindSocket, { (it as? ErrnoException)?.errno }, OsConstants.EPERM)
 
+    /** True while the lost network is being asked for again (see [ScopeNetwork.Lost]); see [ScopeLink.isReconnecting]. */
+    val isReconnecting: Boolean get() = link.isReconnecting
+
     /** Unregisters callbacks and releases any requested network; state goes to Idle. Safe to call twice. */
     fun release() = link.release()
 
