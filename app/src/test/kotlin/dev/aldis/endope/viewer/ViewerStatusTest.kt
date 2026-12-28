@@ -11,17 +11,26 @@ import kotlin.test.assertTrue
 
 private fun connected() = ScopeNetwork.Connected(FakeNetwork(1), ssid = "Suear-1234")
 
+/** [screenFor] with the connector's retrying left on, as in the common case; a test passes [reconnectBlocked] to change it. */
+private fun screen(
+    network: ScopeNetwork,
+    vpnBlocked: Boolean = false,
+    keepViewer: Boolean = false,
+    stillOnScopeWifi: Boolean = false,
+    reconnectBlocked: Boolean = false,
+) = screenFor(network, vpnBlocked, keepViewer, stillOnScopeWifi, reconnectBlocked)
+
 class ViewerStatusTest {
     @Test
     fun `the viewer replaces the Connect screen only once the network is connected`() {
-        assertEquals(ScreenChoice.Viewer, screenFor(connected()))
+        assertEquals(ScreenChoice.Viewer, screen(connected()))
         val others = listOf(
             ScopeNetwork.Idle,
             ScopeNetwork.Searching,
             ScopeNetwork.Lost,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound),
         )
-        others.forEach { assertTrue(screenFor(it) is ScreenChoice.Connect, "$it") }
+        others.forEach { assertTrue(screen(it) is ScreenChoice.Connect, "$it") }
     }
 
     @Test
@@ -36,33 +45,33 @@ class ViewerStatusTest {
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff) to ConnectMessage.WifiOff,
         )
         expected.forEach { (network, message) ->
-            assertEquals(ScreenChoice.Connect(message), screenFor(network), "$network")
+            assertEquals(ScreenChoice.Connect(message), screen(network), "$network")
         }
     }
 
     @Test
     fun `a lost network the app asks for again by itself says reconnecting, and connection lost only when it cannot`() {
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screenFor(ScopeNetwork.Lost))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screen(ScopeNetwork.Lost))
         assertEquals(
             ScreenChoice.Connect(ConnectMessage.Lost),
-            screenFor(ScopeNetwork.Lost, reconnectBlocked = true),
+            screen(ScopeNetwork.Lost, reconnectBlocked = true),
             "a missing permission or a VPN: nothing is being retried",
         )
-        assertEquals(ScreenChoice.Viewer, screenFor(ScopeNetwork.Lost, keepViewer = true, reconnectBlocked = true))
+        assertEquals(ScreenChoice.Viewer, screen(ScopeNetwork.Lost, keepViewer = true, reconnectBlocked = true))
     }
 
     @Test
     fun `an idle network shows the still-on-the-scope notice only when asked`() {
-        assertEquals(ScreenChoice.Connect(ConnectMessage.StillOnScopeWifi), screenFor(ScopeNetwork.Idle, stillOnScopeWifi = true))
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), screenFor(ScopeNetwork.Idle, stillOnScopeWifi = false))
-        assertEquals(ScreenChoice.Viewer, screenFor(connected(), stillOnScopeWifi = true), "the notice never covers a viewer")
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screenFor(ScopeNetwork.Searching, stillOnScopeWifi = true))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.StillOnScopeWifi), screen(ScopeNetwork.Idle, stillOnScopeWifi = true))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), screen(ScopeNetwork.Idle, stillOnScopeWifi = false))
+        assertEquals(ScreenChoice.Viewer, screen(connected(), stillOnScopeWifi = true), "the notice never covers a viewer")
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screen(ScopeNetwork.Searching, stillOnScopeWifi = true))
     }
 
     @Test
     fun `only the search in flight blocks the Connect button`() {
         val busy = ConnectMessage.entries.filter { it.busy }
-        assertEquals(listOf(ConnectMessage.Searching, ConnectMessage.Reconnecting), busy)
+        assertEquals(listOf(ConnectMessage.Searching), busy)
     }
 
     @Test
@@ -115,18 +124,18 @@ class ViewerStatusTest {
 
     @Test
     fun `a VPN that blocks the scope keeps the Connect screen over a connected network`() {
-        assertEquals(ScreenChoice.Connect(ConnectMessage.VpnBlocking), screenFor(connected(), vpnBlocked = true))
-        assertEquals(ScreenChoice.Viewer, screenFor(connected(), vpnBlocked = false))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.VpnBlocking), screen(connected(), vpnBlocked = true))
+        assertEquals(ScreenChoice.Viewer, screen(connected(), vpnBlocked = false))
     }
 
     @Test
     fun `a search or a lost network keeps the viewer in front only while it was showing`() {
-        assertEquals(ScreenChoice.Viewer, screenFor(ScopeNetwork.Lost, keepViewer = true))
-        assertEquals(ScreenChoice.Viewer, screenFor(ScopeNetwork.Searching, keepViewer = true))
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screenFor(ScopeNetwork.Lost, keepViewer = false))
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screenFor(ScopeNetwork.Searching))
+        assertEquals(ScreenChoice.Viewer, screen(ScopeNetwork.Lost, keepViewer = true))
+        assertEquals(ScreenChoice.Viewer, screen(ScopeNetwork.Searching, keepViewer = true))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screen(ScopeNetwork.Lost, keepViewer = false))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screen(ScopeNetwork.Searching))
         val failed = ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound)
-        assertEquals(ScreenChoice.Connect(ConnectMessage.NotFound), screenFor(failed, keepViewer = true))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.NotFound), screen(failed, keepViewer = true))
     }
 
     @Test

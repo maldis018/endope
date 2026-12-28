@@ -72,7 +72,6 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
     action = when (message) {
         ConnectMessage.Idle,
         ConnectMessage.Searching,
-        ConnectMessage.Reconnecting,
         ConnectMessage.StillOnScopeWifi,
         -> ConnectAction.Connect
         ConnectMessage.NotFound,
@@ -80,6 +79,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.WifiOff,
         ConnectMessage.PermissionDenied,
         ConnectMessage.Lost,
+        ConnectMessage.Reconnecting,
         ConnectMessage.VpnBlocking,
         -> ConnectAction.TryAgain
     },

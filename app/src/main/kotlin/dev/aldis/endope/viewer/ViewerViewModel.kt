@@ -104,8 +104,10 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * a reconnecting session.
  * @property stillOnScopeWifi the user left the viewer with Back, yet the phone is on the scope's Wi-Fi (joined in Android's
  * settings, which an app cannot leave); the Connect screen says so.
- * @property reconnectBlocked a lost network is not being asked for again by the app itself: a VPN is in the way, the
- * request needs a permission the user was never asked for, or the user left the viewer.
+ * @property reconnectBlocked a lost network is not being asked for again by the app itself (the connector has no live
+ * request: a permission is missing, the pair is not approved, or the request could not be registered), or the user
+ * left the viewer. The Connect screen then says the connection is lost instead of that it is reconnecting. A VPN does
+ * not change that: the request is still made behind one, and the VPN page shows once the scope is back.
  * @property keepViewer the viewer was showing and the network is being won back, so it stays in front during a search
  * or a loss. While Wi-Fi is off the Wi-Fi off page shows and the viewer is forgotten; a lost network asked for again
  * after Wi-Fi returns shows the Connect screen's Reconnecting page.
@@ -201,11 +203,12 @@ class ViewerViewModel(
     private val battery = MutableStateFlow<Battery?>(null)
 
     /**
-     * Whether the next low reading shows the warning ([lowBatteryStep]). Armed at the start of the process and by each
+     * Whether the next low reading shows the warning ([lowBatteryStep]). Armed for each new view model and by each
      * Connect tap, so the warning comes once per connect: not after a stall, a reconnect or a new session, only after
      * the level has recovered or the scope has charged. It lives here, not in the screen, which is composed anew
      * whenever the viewer leaves and returns (Wi-Fi off and on), and it is not saved across process death, so a new
-     * process starts armed.
+     * process starts armed. A new view model in a process that lives on (the activity was finished) is armed too, so an
+     * automatic connect at the next start may warn again.
      */
     private var lowBatteryArmed = true
     private val lowBatteryWarnings = Channel<Int>(Channel.BUFFERED)
@@ -325,7 +328,7 @@ class ViewerViewModel(
             connectionLost = lost,
             frameStale = stale,
             stillOnScopeWifi = stillOnScope,
-            reconnectBlocked = vpn || declined || userLeft.value,
+            reconnectBlocked = userLeft.value || !connection.isReconnecting,
             keepViewer = view.viewerShown && !vpn && !declined,
             battery = battery,
             accel = picture.accel,

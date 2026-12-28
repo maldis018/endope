@@ -80,6 +80,9 @@ private class FakeConnection : ScopeConnection {
 
     override fun missingPermissions() = permissions
 
+    /** True when the connector has a live request for the lost network, as the real one does for an approved pair. */
+    override var isReconnecting = true
+
     override fun connect() {
         connects++
     }
@@ -1867,6 +1870,7 @@ class ViewerViewModelTest {
     fun `a lost network that needs a permission nobody asked for says connection lost, not reconnecting`() = runTest {
         val vm = streamingViewModel()
         connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+        connection.isReconnecting = false
 
         connection.state.value = ScopeNetwork.Lost
         runCurrent()
@@ -1876,19 +1880,26 @@ class ViewerViewModelTest {
     }
 
     @Test
-    fun `a lost network behind a VPN that blocks the sockets says connection lost, not reconnecting`() = runTest {
-        connection.vpnBlocking = true
-        val vm = viewModel()
-        connection.state.value = SCOPE_WIFI
-        vm.onStart()
-        runCurrent()
-        assertTrue(vm.uiState.value.vpnBlocked)
+    fun `a lost network behind a VPN says reconnecting while the request is live, and connection lost when it is not`() =
+        runTest {
+            connection.vpnBlocking = true
+            val vm = viewModel()
+            connection.state.value = SCOPE_WIFI
+            vm.onStart()
+            runCurrent()
+            assertTrue(vm.uiState.value.vpnBlocked)
 
-        connection.state.value = ScopeNetwork.Lost
-        runCurrent()
+            connection.state.value = ScopeNetwork.Lost
+            runCurrent()
+            assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), vm.uiState.value.screen(), "it is retrying")
 
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), vm.uiState.value.screen())
-    }
+            connection.isReconnecting = false
+            connection.state.value = ScopeNetwork.Idle
+            runCurrent()
+            connection.state.value = ScopeNetwork.Lost
+            runCurrent()
+            assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), vm.uiState.value.screen(), "nothing is retrying")
+        }
 
     @Test
     fun `Wi-Fi coming back after being off shows reconnecting while the app asks for the network by itself`() = runTest {
@@ -1902,6 +1913,24 @@ class ViewerViewModelTest {
 
         assertFalse(vm.uiState.value.reconnectBlocked)
         assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `Try again on the Reconnecting page uses a scope Wi-Fi the user joined meanwhile`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), vm.uiState.value.screen())
+        val probes = connection.probes
+        connection.scopeOnCurrentWifi = true
+
+        vm.onConnectTapped()
+        runCurrent()
+
+        assertEquals(probes + 1, connection.probes)
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
     }
 
     private fun low(percent: Int, charging: Boolean = false) = Battery(percent, charging, sensorOk = true)
@@ -1998,6 +2027,7 @@ class ViewerViewModelTest {
 private class RecordingPlatform : WifiPlatform<Network> {
     var wifiEnabled = true
     var stored: KnownScope? = null
+    var failNextRequest: RuntimeException? = null
 
     class Request(val events: LinkEvents<Network>) : Registration {
         var cancelled = false
@@ -2030,8 +2060,17 @@ private class RecordingPlatform : WifiPlatform<Network> {
 
     override fun isGranted(permission: String) = true
 
-    override fun requestScope(events: LinkEvents<Network>, exact: ScopeAccessPoint?, giveUpAfter: kotlin.time.Duration?) =
-        Request(events).also { requests += it }
+    override fun requestScope(
+        events: LinkEvents<Network>,
+        exact: ScopeAccessPoint?,
+        giveUpAfter: kotlin.time.Duration?,
+    ): Request {
+        failNextRequest?.let {
+            failNextRequest = null
+            throw it
+        }
+        return Request(events).also { requests += it }
+    }
 
     override fun holdWifi(events: LinkEvents<Network>) = Request(events).also { requests += it }
 
@@ -2053,6 +2092,8 @@ private class LinkConnection(platform: WifiPlatform<Network>) : ScopeConnection 
     private val link = ScopeLink(platform, sdkInt = 36) { change: LinkState<Network> -> _state.value = change.toScopeNetwork() }
 
     override fun missingPermissions() = link.missingPermissions()
+
+    override val isReconnecting get() = link.isReconnecting
 
     override fun connect() = link.connect()
 
@@ -2130,6 +2171,46 @@ class ViewerWithRealLinkTest {
             platform.live.single().events.onAvailable(FakeNetwork(2))
             assertEquals(ScreenChoice.Viewer, screen())
             assertEquals(2, sessions.created.size, "a new session on the new network")
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `a reconnect that cannot be registered after Wi-Fi comes back says connection lost, with Try again, not reconnecting`() {
+        val platform = RecordingPlatform()
+        platform.stored = KnownScope(ScopeAccessPoint("Suear-1b0b", "44:73:07:27:a1:9f"), approved = true, confirmed = true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val connection = LinkConnection(platform)
+        val vm = ViewerViewModel(
+            userLeft = UserLeft(),
+            connection = connection,
+            sessions = FakeSessions(),
+            pictures = FakePictures(),
+            settingsStore = FakeSettingsStore(),
+            activeNetwork = { null },
+            log = { _, _ -> },
+            scope = scope,
+        )
+        fun screen() = vm.uiState.value.let {
+            screenFor(it.network, it.vpnBlocked, it.keepViewer, it.stillOnScopeWifi, it.reconnectBlocked)
+        }
+        try {
+            vm.onStart()
+            runBlocking { vm.onConnectTapped() }
+            platform.live.single().events.onAvailable(FakeNetwork(1))
+            platform.live.single().events.onLost(FakeNetwork(1))
+            platform.wifiEnabled = false
+            platform.live.single().events.onWifiDisabled()
+            assertEquals(ScreenChoice.Connect(ConnectMessage.WifiOff), screen())
+
+            platform.wifiEnabled = true
+            platform.failNextRequest = IllegalStateException("too many requests")
+            platform.requests.last { !it.cancelled }.events.onWifiEnabled()
+
+            assertEquals(ScopeNetwork.Lost, connection.state.value)
+            assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), screen(), "nothing is being retried")
+            assertTrue(platform.live.isEmpty())
         } finally {
             scope.cancel()
         }

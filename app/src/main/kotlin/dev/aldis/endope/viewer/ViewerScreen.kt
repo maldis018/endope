@@ -65,7 +65,6 @@ import dev.aldis.endope.viewer.snapshot.shutterEnabled
 import dev.aldis.endope.viewer.snapshot.SnapshotViewModel
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -91,11 +90,11 @@ import kotlinx.coroutines.launch
 fun ViewerScreen(
     state: ViewerUiState,
     modifier: Modifier = Modifier,
-    onSettingsChange: ((ViewerSettings) -> ViewerSettings) -> Unit = {},
-    latestJpeg: () -> ByteArray? = { null },
-    pictureCurrent: () -> Boolean = { false },
-    lowBattery: Flow<Int> = emptyFlow(),
-    onLeave: () -> Unit = {},
+    onSettingsChange: ((ViewerSettings) -> ViewerSettings) -> Unit,
+    latestJpeg: () -> ByteArray?,
+    pictureCurrent: () -> Boolean,
+    lowBattery: Flow<Int>,
+    onLeave: () -> Unit,
 ) {
     LightSystemBarIcons()
     KeepScreenOn(keepScreenOnFor(state.session, state.settings))

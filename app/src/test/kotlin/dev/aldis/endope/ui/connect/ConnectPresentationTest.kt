@@ -13,7 +13,6 @@ class ConnectPresentationTest {
     fun `the first visit and a search in flight say Connect`() {
         assertEquals(ConnectAction.Connect, connectPresentation(ConnectMessage.Idle).action)
         assertEquals(ConnectAction.Connect, connectPresentation(ConnectMessage.Searching).action)
-        assertEquals(ConnectAction.Connect, connectPresentation(ConnectMessage.Reconnecting).action)
     }
 
     @Test
@@ -32,6 +31,7 @@ class ConnectPresentationTest {
             ConnectMessage.WifiOff,
             ConnectMessage.PermissionDenied,
             ConnectMessage.Lost,
+            ConnectMessage.Reconnecting,
             ConnectMessage.VpnBlocking,
         )
         failures.forEach { assertEquals(ConnectAction.TryAgain, connectPresentation(it).action, "$it") }
@@ -40,7 +40,6 @@ class ConnectPresentationTest {
     @Test
     fun `the button is disabled exactly while a request is in flight`() {
         assertFalse(connectPresentation(ConnectMessage.Searching).actionEnabled)
-        assertFalse(connectPresentation(ConnectMessage.Reconnecting).actionEnabled)
         ConnectMessage.entries.filter { !it.busy }.forEach {
             assertTrue(connectPresentation(it).actionEnabled, "$it")
         }

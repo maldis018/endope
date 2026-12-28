@@ -15,8 +15,8 @@ enum class ConnectMessage(val busy: Boolean = false) {
     PermissionDenied,
     Lost,
 
-    /** The lost network is being asked for again by the app itself, as when Wi-Fi came back; nothing to do but wait. */
-    Reconnecting(busy = true),
+    /** The lost network is being asked for again by the app itself, as when Wi-Fi came back; Try again probes the current Wi-Fi. */
+    Reconnecting,
     VpnBlocking,
 
     /** The user left the viewer, but the phone is still on the scope's Wi-Fi, which only Android's settings can leave. */
@@ -36,7 +36,7 @@ sealed interface ScreenChoice {
  * A VPN that blocks the sockets ([vpnBlocked]) keeps the Connect screen up even on a connected network. While the
  * viewer is up ([keepViewer]) a search or a lost network keeps it in front, since the app is reconnecting by itself.
  * A lost network the app is asking for again by itself, with no viewer to keep up (Wi-Fi was off and came back), says
- * it is reconnecting; [reconnectBlocked] means it cannot, so it says the connection is lost. With nothing requested,
+ * it is reconnecting; [reconnectBlocked] means nothing is being retried, so it says the connection is lost. With nothing requested,
  * [stillOnScopeWifi] says the phone is on the scope's Wi-Fi after the user left the viewer.
  */
 fun screenFor(
@@ -44,7 +44,7 @@ fun screenFor(
     vpnBlocked: Boolean = false,
     keepViewer: Boolean = false,
     stillOnScopeWifi: Boolean = false,
-    reconnectBlocked: Boolean = false,
+    reconnectBlocked: Boolean,
 ): ScreenChoice =
     when (network) {
         is ScopeNetwork.Connected ->

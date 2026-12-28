@@ -37,6 +37,9 @@ interface ScopeConnection {
 
     fun missingPermissions(): List<String>
 
+    /** True while the lost network is being asked for again by the connector itself, with nothing for the user to do. */
+    val isReconnecting: Boolean
+
     fun connect()
 
     fun release()
@@ -85,6 +88,8 @@ class WifiScopeConnection(private val connector: WifiConnector) : ScopeConnectio
     override val state get() = connector.state
 
     override fun missingPermissions() = connector.missingPermissions()
+
+    override val isReconnecting get() = connector.isReconnecting
 
     override fun connect() = connector.connect()
 
