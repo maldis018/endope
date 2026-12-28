@@ -86,6 +86,13 @@ private class FakeConnection : ScopeConnection {
         return scopeOnCurrentWifi
     }
 
+    var scopeCheckDelay = 0.seconds
+
+    override suspend fun isCurrentWifiScope(address: CameraAddress): Boolean {
+        delay(scopeCheckDelay)
+        return scopeOnCurrentWifi
+    }
+
     override fun vpnBlocks(network: Network): Boolean {
         if (vpnFailures > 0) {
             vpnFailures--
@@ -1170,7 +1177,7 @@ class ViewerViewModelTest {
         }
     }
 
-    private fun ViewerUiState.screen() = screenFor(network, vpnBlocked, keepViewer)
+    private fun ViewerUiState.screen() = screenFor(network, vpnBlocked, keepViewer, stillOnScopeWifi)
 
     @Test
     fun `leaving the viewer stops the session, releases the network and shows the idle Connect screen`() = runTest {
@@ -1587,5 +1594,104 @@ class ViewerViewModelTest {
 
         assertFalse(vm.uiState.value.frameStale)
         assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    /** The phone is on the scope's Wi-Fi from Android's settings, the viewer is up, and the user presses Back. */
+    private fun TestScope.leftWhileOnSettingsWifi(): ViewerViewModel {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen(), "the cold launch uses the scope's Wi-Fi")
+        vm.leaveViewer()
+        runCurrent()
+        return vm
+    }
+
+    @Test
+    fun `after Back the viewer does not return when the screen goes off and on while still on the scope's Wi-Fi`() =
+        runTest {
+            val vm = leftWhileOnSettingsWifi()
+            val probes = connection.probes
+
+            vm.onStop(changingConfigurations = false)
+            advanceTimeBy(5.seconds)
+            vm.onStart()
+            runCurrent()
+            vm.onStop(changingConfigurations = false)
+            vm.onStart()
+            advanceTimeBy(120.seconds)
+
+            assertEquals(probes, connection.probes, "no taking of the scope's Wi-Fi without a tap")
+            assertEquals(1, sessions.created.size)
+            assertEquals(ScreenChoice.Connect(ConnectMessage.StillOnScopeWifi), vm.uiState.value.screen())
+        }
+
+    @Test
+    fun `Connect after Back takes the scope's Wi-Fi again, and the next start does too`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+
+        vm.onConnectTapped()
+        runCurrent()
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(2, sessions.created.size)
+
+        // The tap cleared the user's choice: with the network dropped, the next start is the usual cold start.
+        connection.state.value = ScopeNetwork.Idle
+        runCurrent()
+        val probes = connection.probes
+        vm.onStop(changingConfigurations = false)
+        vm.onStart()
+        runCurrent()
+        assertEquals(probes + 1, connection.probes)
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `leaving the scope's Wi-Fi in settings after Back clears the notice at the next start`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+        assertTrue(vm.uiState.value.stillOnScopeWifi)
+
+        connection.scopeOnCurrentWifi = false
+        vm.onStop(changingConfigurations = false)
+        vm.onStart()
+        runCurrent()
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `after Back with the phone no longer on the scope's Wi-Fi the Connect screen is the plain idle one`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        connection.scopeOnCurrentWifi = false
+
+        vm.leaveViewer()
+        runCurrent()
+
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a Connect tap that lands before the Wi-Fi check answers is not undone by the answer`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        connection.scopeCheckDelay = 200.milliseconds
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        vm.leaveViewer()
+
+        vm.onConnectTapped()
+        advanceTimeBy(500.milliseconds)
+        runCurrent()
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
     }
 }

@@ -28,7 +28,7 @@ fun EndopeApp(viewModel: ViewerViewModel, modifier: Modifier = Modifier) {
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         viewModel.onPermissionsAnswered()
     }
-    when (val screen = screenFor(state.network, state.vpnBlocked, state.keepViewer)) {
+    when (val screen = screenFor(state.network, state.vpnBlocked, state.keepViewer, state.stillOnScopeWifi)) {
         is ScreenChoice.Connect -> ConnectScreen(
             message = screen.message,
             onConnect = {

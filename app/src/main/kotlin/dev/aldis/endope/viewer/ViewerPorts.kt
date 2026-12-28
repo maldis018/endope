@@ -33,6 +33,9 @@ interface ScopeConnection {
     /** Joins the phone's current Wi-Fi when the scope answers on it, with no prompt. See [WifiConnector]. */
     suspend fun useCurrentWifiIfScope(address: CameraAddress): Boolean
 
+    /** True when the current Wi-Fi answers as the scope, without joining it or changing [state]. */
+    suspend fun isCurrentWifiScope(address: CameraAddress): Boolean
+
     /** True when a VPN stops sockets from being bound to [network]. */
     fun vpnBlocks(network: Network): Boolean
 }
@@ -77,6 +80,8 @@ class WifiScopeConnection(private val connector: WifiConnector) : ScopeConnectio
     override fun release() = connector.release()
 
     override suspend fun useCurrentWifiIfScope(address: CameraAddress) = connector.useCurrentWifiIfScope(address)
+
+    override suspend fun isCurrentWifiScope(address: CameraAddress) = connector.currentWifiIsScope(address)
 
     override fun vpnBlocks(network: Network) = connector.vpnBlocks(network)
 }

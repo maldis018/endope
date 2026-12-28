@@ -41,6 +41,14 @@ class ViewerStatusTest {
     }
 
     @Test
+    fun `an idle network shows the still-on-the-scope notice only when asked`() {
+        assertEquals(ScreenChoice.Connect(ConnectMessage.StillOnScopeWifi), screenFor(ScopeNetwork.Idle, stillOnScopeWifi = true))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), screenFor(ScopeNetwork.Idle, stillOnScopeWifi = false))
+        assertEquals(ScreenChoice.Viewer, screenFor(connected(), stillOnScopeWifi = true), "the notice never covers a viewer")
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screenFor(ScopeNetwork.Searching, stillOnScopeWifi = true))
+    }
+
+    @Test
     fun `only the search in flight blocks the Connect button`() {
         val busy = ConnectMessage.entries.filter { it.busy }
         assertEquals(listOf(ConnectMessage.Searching), busy)

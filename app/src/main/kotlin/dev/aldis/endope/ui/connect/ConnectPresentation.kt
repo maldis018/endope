@@ -41,7 +41,8 @@ data class ConnectPresentation(
 /**
  * The headline, advice, button and helper for a [message]. A state that follows a failure or a refusal says "Try again"; the first
  * visit and a search in flight say "Connect". A lost connection counts as a failure, so it says "Try again" too.
- * Only the states whose cause lives in a system page get a helper: Wi-Fi off, a denied permission, and a VPN.
+ * Only the states whose cause or cure lives in a system page get a helper: Wi-Fi off, a denied permission, a VPN, and
+ * still being on the scope's Wi-Fi (Android only lets the user leave a network joined in its settings).
  */
 fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectPresentation(
     headline = when (message) {
@@ -53,6 +54,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.PermissionDenied -> R.string.connect_status_permission_denied
         ConnectMessage.Lost -> R.string.connect_status_lost
         ConnectMessage.VpnBlocking -> R.string.connect_status_vpn
+        ConnectMessage.StillOnScopeWifi -> R.string.connect_status_on_scope_wifi
     },
     detail = when (message) {
         ConnectMessage.Idle -> R.string.connect_detail_idle
@@ -63,9 +65,10 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.PermissionDenied -> R.string.connect_detail_permission_denied
         ConnectMessage.Lost -> R.string.connect_detail_lost
         ConnectMessage.VpnBlocking -> R.string.connect_detail_vpn
+        ConnectMessage.StillOnScopeWifi -> R.string.connect_detail_on_scope_wifi
     },
     action = when (message) {
-        ConnectMessage.Idle, ConnectMessage.Searching -> ConnectAction.Connect
+        ConnectMessage.Idle, ConnectMessage.Searching, ConnectMessage.StillOnScopeWifi -> ConnectAction.Connect
         ConnectMessage.NotFound,
         ConnectMessage.Declined,
         ConnectMessage.WifiOff,
@@ -76,7 +79,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
     },
     actionEnabled = !message.busy,
     helper = when (message) {
-        ConnectMessage.WifiOff -> ConnectHelper.WifiSettings
+        ConnectMessage.WifiOff, ConnectMessage.StillOnScopeWifi -> ConnectHelper.WifiSettings
         ConnectMessage.PermissionDenied -> ConnectHelper.AppSettings
         ConnectMessage.VpnBlocking -> ConnectHelper.VpnSettings
         ConnectMessage.Idle,
