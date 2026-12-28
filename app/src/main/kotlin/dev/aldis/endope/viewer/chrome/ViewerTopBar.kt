@@ -29,6 +29,7 @@ import dev.aldis.endope.protocol.Battery
 
 private val StreamingGreen = Color(0xFF4CAF50)
 private val ReconnectingAmber = Color(0xFFFFC107)
+private val LostRed = Color(0xFFE57373)
 private val DownGrey = Color(0xFF9E9E9E)
 
 /**
@@ -53,6 +54,7 @@ fun ViewerTopBar(
             when (quality) {
                 ConnectionQuality.Streaming -> R.string.viewer_quality_streaming
                 ConnectionQuality.Reconnecting -> R.string.viewer_quality_reconnecting
+                ConnectionQuality.Lost -> R.string.viewer_quality_lost
                 ConnectionQuality.Down -> R.string.viewer_quality_down
             },
         ),
@@ -154,6 +156,7 @@ private fun QualityDot(quality: ConnectionQuality) {
                 when (quality) {
                     ConnectionQuality.Streaming -> StreamingGreen
                     ConnectionQuality.Reconnecting -> ReconnectingAmber
+                    ConnectionQuality.Lost -> LostRed
                     ConnectionQuality.Down -> DownGrey
                 },
             ),

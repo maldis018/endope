@@ -20,8 +20,12 @@
     <string name="connect_detail_permission_denied">Endope needs it to find the scope\'s Wi-Fi. Allow it, then try again.</string>
     <string name="connect_status_lost">Connection lost</string>
     <string name="connect_detail_lost">Check that the scope is still on and close by, then try again.</string>
+    <string name="connect_status_reconnecting">Reconnecting to the scope</string>
+    <string name="connect_detail_reconnecting">Looking for your scope again. Keep it on and close by.</string>
     <string name="connect_status_vpn">A VPN is in the way</string>
     <string name="connect_detail_vpn">Turn off the VPN, or exclude Endope from it, then try again.</string>
+    <string name="connect_status_on_scope_wifi">Still on the scope\'s Wi-Fi</string>
+    <string name="connect_detail_on_scope_wifi">Android keeps this network until you leave it in Wi-Fi settings. Tap Connect to open the viewer again.</string>
     <string name="viewer_picture_description">Live picture from the scope</string>
     <string name="viewer_action_calibrate">Calibrate this way up</string>
     <string name="viewer_action_reset_zoom">Reset zoom</string>
@@ -31,6 +35,7 @@
     <string name="viewer_state_connecting">Connecting</string>
     <string name="viewer_state_live">Live</string>
     <string name="viewer_state_reconnecting">Reconnecting</string>
+    <string name="viewer_state_lost">Connection lost</string>
     <string name="viewer_state_stopped">Stopped</string>
     <string name="viewer_state_cannot_decode">Cannot decode the picture</string>
     <string name="viewer_skipped">%1$d skipped</string>
@@ -41,9 +46,12 @@
     <string name="viewer_status_description">%1$s. %2$s</string>
     <string name="viewer_quality_streaming">Streaming</string>
     <string name="viewer_quality_reconnecting">Reconnecting</string>
+    <string name="viewer_quality_lost">Connection lost</string>
     <string name="viewer_quality_down">Not connected</string>
     <string name="viewer_settings_button">Settings</string>
     <string name="viewer_chip_reconnecting">Reconnecting&#8230;</string>
+    <string name="viewer_chip_lost">Connection lost</string>
+    <string name="viewer_chip_lost_hint">Still trying. Press Back to leave.</string>
     <string name="viewer_chip_connecting">Connecting&#8230;</string>
     <string name="viewer_low_battery">Scope battery is low (%1$d%%). Plug in the charger.</string>
     <string name="settings_title">Settings</string>

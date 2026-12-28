@@ -125,6 +125,20 @@ class WifiConnector(context: Context) {
     }
 
     /**
+     * True when the current Wi-Fi network answers [address] as the scope does, within [timeout]; false otherwise. Only
+     * asks: the state does not change and nothing is held, unlike [useCurrentWifiIfScope]. For telling the user the
+     * phone is still on the scope's Wi-Fi after they left the viewer. Needs no runtime permission and never throws
+     * (apart from cancellation).
+     */
+    suspend fun currentWifiIsScope(
+        address: CameraAddress = CameraAddress(),
+        timeout: Duration = 300.milliseconds,
+    ): Boolean {
+        val network = platform.currentWifi()?.network ?: return false
+        return devinfoProbe(network.scopeSocketFactory(), address, timeout) != null
+    }
+
+    /**
      * True when the app may not use [network] because a VPN holds its traffic: an always-on VPN without bypass makes
      * `Network.bindSocket` fail with EPERM, so no socket can reach the scope. Tries a throwaway socket, closed either
      * way. False also when binding fails for another reason.
@@ -134,6 +148,12 @@ class WifiConnector(context: Context) {
      */
     fun vpnBlocks(network: Network): Boolean =
         bindingRefused(network::bindSocket, { (it as? ErrnoException)?.errno }, OsConstants.EPERM)
+
+    /** True while the lost network is being asked for again (see [ScopeNetwork.Lost]); see [ScopeLink.isReconnecting]. */
+    val isReconnecting: Boolean get() = link.isReconnecting
+
+    /** Registers the request for the lost network again at once; see [ScopeLink.retryNow]. */
+    fun retryReconnect() = link.retryNow()
 
     /** Unregisters callbacks and releases any requested network; state goes to Idle. Safe to call twice. */
     fun release() = link.release()

@@ -17,6 +17,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
+/**
+ * Whether the user left the viewer with Back and has not tapped Connect since. It is held by the app container, not by
+ * the view model, so it lasts as long as the process: on Android 10 and 11 Back on the Connect screen finishes the
+ * activity and clears its view model while the process lives on, and the choice must still stand when the app opens
+ * again.
+ */
+class UserLeft {
+    @Volatile
+    var value: Boolean = false
+}
+
 // The view model talks to the framework only through these small interfaces, so its lifecycle and retry rules run
 // in JVM tests with fakes. The classes after them are the thin production implementations.
 
@@ -26,12 +37,21 @@ interface ScopeConnection {
 
     fun missingPermissions(): List<String>
 
+    /** True while the lost network is being asked for again by the connector itself, with nothing for the user to do. */
+    val isReconnecting: Boolean
+
+    /** Registers the lost network's request again now, for a tap on Try again; does nothing unless [isReconnecting]. */
+    fun retryReconnect()
+
     fun connect()
 
     fun release()
 
     /** Joins the phone's current Wi-Fi when the scope answers on it, with no prompt. See [WifiConnector]. */
     suspend fun useCurrentWifiIfScope(address: CameraAddress): Boolean
+
+    /** True when the current Wi-Fi answers as the scope, without joining it or changing [state]. */
+    suspend fun isCurrentWifiScope(address: CameraAddress): Boolean
 
     /** True when a VPN stops sockets from being bound to [network]. */
     fun vpnBlocks(network: Network): Boolean
@@ -72,11 +92,17 @@ class WifiScopeConnection(private val connector: WifiConnector) : ScopeConnectio
 
     override fun missingPermissions() = connector.missingPermissions()
 
+    override val isReconnecting get() = connector.isReconnecting
+
+    override fun retryReconnect() = connector.retryReconnect()
+
     override fun connect() = connector.connect()
 
     override fun release() = connector.release()
 
     override suspend fun useCurrentWifiIfScope(address: CameraAddress) = connector.useCurrentWifiIfScope(address)
+
+    override suspend fun isCurrentWifiScope(address: CameraAddress) = connector.currentWifiIsScope(address)
 
     override fun vpnBlocks(network: Network) = connector.vpnBlocks(network)
 }

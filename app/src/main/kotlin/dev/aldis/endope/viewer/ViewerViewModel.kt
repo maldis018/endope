@@ -13,20 +13,27 @@ import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.viewer.chrome.ConnectionQuality
+import dev.aldis.endope.viewer.chrome.connectionQuality
+import dev.aldis.endope.viewer.chrome.lowBatteryStep
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -34,14 +41,46 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** How long the scope's Wi-Fi is kept after the app leaves the screen, so switching apps does not re-ask the user. */
 private val NETWORK_HOLD_AFTER_STOP = 60.seconds
+
+/**
+ * How long the link may be won back without a picture before the viewer says the connection is lost. The app keeps
+ * trying after that; the label only stops promising that it is about to come back.
+ */
+internal val CONNECTION_LOST_AFTER = 30.seconds
+
+/**
+ * How long the newest picture may be without a successor before it counts as stale and the shutter is turned off. The
+ * session itself takes longer to notice a silent camera (it turns to reconnecting only after its own silence timeout),
+ * and until then the viewer would read as live over a frozen picture. The scope sends at least several pictures a
+ * second, so 2 seconds is many missed frames and still short enough that a tap never saves a frozen one.
+ */
+internal val FRAME_STALE_AFTER = 2.seconds
+
+/**
+ * How long after the user leaves the viewer to wait before asking whether the phone is still on the scope's Wi-Fi.
+ * Releasing the app's own request only starts Android disconnecting that network, and the scope can still answer for a
+ * moment, so an answer taken at once could name a network that is about to go.
+ */
+internal val SCOPE_WIFI_SETTLE = 1500.milliseconds
+
+/** How often the Connect screen asks again while it says the phone is still on the scope's Wi-Fi, so the notice clears by itself. */
+internal val SCOPE_WIFI_RECHECK = 3.seconds
+
+/**
+ * How many answers in a row must say the phone is not on the scope's Wi-Fi before the notice is dropped. The check is
+ * one short UDP probe, so a single miss (weak signal, a stalled scope) says little.
+ */
+internal const val SCOPE_WIFI_MISSES_TO_CLEAR = 2
 
 /** How long to wait before starting a session again after it failed for a reason other than a VPN. */
 private val RETRY_AFTER_FAILURE = 3.seconds
@@ -55,7 +94,23 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property framesPerSecond complete frames per second the session received over the last two seconds.
  * @property decodeFailures frames that arrived but did not decode and were skipped.
  * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
- * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
+ * @property connectionLost the viewer has been kept up without the link streaming for [CONNECTION_LOST_AFTER]:
+ * the network lost, searched for or rejoined, the session not yet started, connecting, reconnecting or failed, or a
+ * streaming session whose picture went [frameStale], all counted as one outage from its first moment. It is not set
+ * while the app is off screen, a VPN or missing permission has the Connect screen up, or the Wi-Fi off page is up
+ * (the wait starts again when Wi-Fi returns). The app still keeps trying, and frames returning clear it at once.
+ * @property frameStale the picture shown is older than [FRAME_STALE_AFTER], whatever the session still says. False
+ * while there is no picture yet. The status (dot, battery, chip, readout) and the shutter follow it as they follow
+ * a reconnecting session.
+ * @property stillOnScopeWifi the user left the viewer with Back, yet the phone is on the scope's Wi-Fi (joined in Android's
+ * settings, which an app cannot leave); the Connect screen says so.
+ * @property reconnectBlocked a lost network is not being asked for again by the app itself (the connector has no live
+ * request: a permission is missing, the pair is not approved, or the request could not be registered), or the user
+ * left the viewer. The Connect screen then says the connection is lost instead of that it is reconnecting. A VPN does
+ * not change that: the request is still made behind one, and the VPN page shows once the scope is back.
+ * @property keepViewer the viewer was showing and the network is being won back, so it stays in front during a search
+ * or a loss. While Wi-Fi is off the Wi-Fi off page shows and the viewer is forgotten; a lost network asked for again
+ * after Wi-Fi returns shows the Connect screen's Reconnecting page.
  * @property battery the scope's last battery status in this session, or null before the first.
  * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
  * @property framesDropped frames the session gave up on since it started.
@@ -68,6 +123,10 @@ data class ViewerUiState(
     val framesPerSecond: Double,
     val decodeFailures: Long = 0,
     val vpnBlocked: Boolean = false,
+    val connectionLost: Boolean = false,
+    val frameStale: Boolean = false,
+    val stillOnScopeWifi: Boolean = false,
+    val reconnectBlocked: Boolean = false,
     val keepViewer: Boolean = false,
     val battery: Battery? = null,
     val accel: Accel? = null,
@@ -78,6 +137,18 @@ data class ViewerUiState(
 /** The network state with whether the viewer has been showing: set on Connected, cleared when the request fails. */
 private data class NetworkView(val network: ScopeNetwork, val viewerShown: Boolean)
 
+/** The flags and the battery reading the UI state takes from separate flows. */
+private data class LinkExtras(
+    val vpnBlocked: Boolean,
+    val reconnectDeclined: Boolean,
+    val battery: Battery?,
+    val connectionLost: Boolean,
+    val frameStale: Boolean,
+)
+
+/** The failure count of this run, the stored settings and whether the phone is still on the scope's Wi-Fi after leaving. */
+private data class StoredState(val decodeFailures: Long, val settings: ViewerSettings, val stillOnScopeWifi: Boolean)
+
 /** What the session has produced so far; [accel] and [jpeg] belong to [frame], so they change together. */
 private data class Picture(
     val frame: ImageBitmap? = null,
@@ -85,6 +156,8 @@ private data class Picture(
     val accel: Accel? = null,
     val framesPerSecond: Double = 0.0,
     val framesDropped: Long = 0,
+    /** How many pictures this run has shown; each new one restarts the staleness wait. */
+    val shown: Long = 0,
 )
 
 /**
@@ -110,12 +183,43 @@ class ViewerViewModel(
     private val scope: CoroutineScope,
     private val networkHold: Duration = NETWORK_HOLD_AFTER_STOP,
     private val retryAfterFailure: Duration = RETRY_AFTER_FAILURE,
+    private val connectionLostAfter: Duration = CONNECTION_LOST_AFTER,
+    private val frameStaleAfter: Duration = FRAME_STALE_AFTER,
+    private val scopeWifiSettle: Duration = SCOPE_WIFI_SETTLE,
+    private val scopeWifiRecheck: Duration = SCOPE_WIFI_RECHECK,
+    /**
+     * Set by [leaveViewer] and cleared by a Connect tap. While it is set the app does not take the scope's Wi-Fi by
+     * itself when it comes to the front (screen off and on, or back from another app), because Android does not let an
+     * app leave a network the user joined in settings, so the viewer would otherwise return at once. It is passed in
+     * and lives as long as the process (see [UserLeft]), so it survives this view model; a cold launch starts clear
+     * and may skip to the viewer, as the plan says.
+     */
+    private val userLeft: UserLeft,
 ) : ViewModel(scope) {
     private val foreground = MutableStateFlow(false)
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
     private val picture = MutableStateFlow(Picture())
     private val vpnBlocked = MutableStateFlow(false)
     private val battery = MutableStateFlow<Battery?>(null)
+
+    /**
+     * Whether the next low reading shows the warning ([lowBatteryStep]). Armed for each new view model and by each
+     * Connect tap, so the warning comes once per connect: not after a stall, a reconnect or a new session, only after
+     * the level has recovered or the scope has charged. It lives here, not in the screen, which is composed anew
+     * whenever the viewer leaves and returns (Wi-Fi off and on), and it is not saved across process death, so a new
+     * process starts armed. A new view model in a process that lives on (the activity was finished) is armed too, so an
+     * automatic connect at the next start may warn again.
+     */
+    private var lowBatteryArmed = true
+    private val lowBatteryWarnings = Channel<Int>(Channel.BUFFERED)
+
+    /** The battery percentage each time the low-battery warning is due, from the current session's readings only. */
+    val lowBattery: Flow<Int> = lowBatteryWarnings.receiveAsFlow()
+
+
+
+    /** The phone is on the scope's Wi-Fi after the user left the viewer, so the Connect screen can say so. */
+    private val stillOnScopeWifi = MutableStateFlow(false)
 
     /** The decoder's failure count when this run began, so an earlier run's failures do not count against this one. */
     private val failuresBefore = MutableStateFlow(0L)
@@ -145,6 +249,51 @@ class ViewerViewModel(
         )
     }.stateIn(scope, SharingStarted.Eagerly, NetworkView(connection.state.value, viewerShown = false))
 
+    /**
+     * True when the picture on screen is older than [frameStaleAfter]: no new one was shown for that long. Every picture
+     * shown clears it and restarts the wait, so it is the frame timing itself, and not the session's slower silence
+     * timeout, that says the picture is frozen. False while there is no picture yet, since there is nothing to be
+     * stale. [connectionQuality] treats a stale picture on a streaming session as reconnecting, so the whole status
+     * follows it.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val frameStale: StateFlow<Boolean> = picture.map { it.shown }.distinctUntilChanged().transformLatest { shown ->
+        emit(false)
+        if (shown > 0) {
+            delay(frameStaleAfter)
+            emit(true)
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
+    /**
+     * True once the viewer has been waiting for the link for [connectionLostAfter] without a break. An outage runs from
+     * the first moment the status stops being Live while the viewer is kept, which for a camera that goes quiet is the
+     * moment its picture turns stale ([frameStaleAfter] after the last one, well before the session notices), through
+     * every state in between (a lost or
+     * searching network, a rejoined network whose session has not started yet, a session that is connecting,
+     * reconnecting or failed), until frames return. Only a real end of the wait clears it: streaming again, the viewer
+     * being left (the network going idle or unavailable), the app leaving the screen, or a VPN or missing permission
+     * taking the viewer's place with the Connect screen. The next outage then starts a fresh wait.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val connectionLost: StateFlow<Boolean> = combine(
+        networkView,
+        sessionState,
+        frameStale,
+        combine(foreground, vpnBlocked, reconnectDeclined) { foreground, vpn, declined ->
+            foreground && !vpn && !declined
+        },
+    ) { view, session, stale, viewerWanted ->
+        viewerWanted && view.viewerShown &&
+            connectionQuality(view.network, session, frameStale = stale) != ConnectionQuality.Streaming
+    }.distinctUntilChanged().transformLatest { reconnecting ->
+        emit(false)
+        if (reconnecting) {
+            delay(connectionLostAfter)
+            emit(true)
+        }
+    }.stateIn(scope, SharingStarted.Eagerly, false)
+
     private var releaseJob: Job? = null
 
     /** Debug builds set this from the launch intent; see [cameraAddressFor]. Null means the real scope. */
@@ -154,11 +303,21 @@ class ViewerViewModel(
         networkView,
         sessionState,
         picture,
-        combine(vpnBlocked, reconnectDeclined, battery) { vpn, declined, battery -> Triple(vpn, declined, battery) },
-        combine(pictures.failures, failuresBefore, settingsStore.settings) { failures, before, settings ->
-            (failures - before) to settings
-        },
-    ) { view, session, picture, (vpn, declined, battery), (failures, settings) ->
+        combine(
+            vpnBlocked,
+            reconnectDeclined,
+            battery,
+            connectionLost,
+            frameStale,
+        ) { vpn, declined, level, lost, stale -> LinkExtras(vpn, declined, level, lost, stale) },
+        combine(
+            pictures.failures,
+            failuresBefore,
+            settingsStore.settings,
+            stillOnScopeWifi,
+        ) { failures, before, settings, still -> StoredState(failures - before, settings, still) },
+    ) { view, session, picture, extras, (failures, settings, stillOnScope) ->
+        val (vpn, declined, battery, lost, stale) = extras
         ViewerUiState(
             network = view.network,
             session = session,
@@ -166,6 +325,10 @@ class ViewerViewModel(
             framesPerSecond = picture.framesPerSecond,
             decodeFailures = failures,
             vpnBlocked = vpn,
+            connectionLost = lost,
+            frameStale = stale,
+            stillOnScopeWifi = stillOnScope,
+            reconnectBlocked = userLeft.value || !connection.isReconnecting,
             keepViewer = view.viewerShown && !vpn && !declined,
             battery = battery,
             accel = picture.accel,
@@ -221,6 +384,10 @@ class ViewerViewModel(
     }
 
     private suspend fun connectFromTap(): List<String> {
+        lowBatteryArmed = true
+        userLeft.value = false
+        scopeWatch?.cancel()
+        stillOnScopeWifi.value = false
         if (cameraHostOverride != null) {
             connectToMockCamera()
             return emptyList()
@@ -230,6 +397,11 @@ class ViewerViewModel(
             return emptyList()
         }
         if (connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride))) return emptyList()
+        if (connection.isReconnecting) {
+            // The phone is not on a scope's Wi-Fi: a tap on the lost network's page asks for it again now.
+            connection.retryReconnect()
+            return emptyList()
+        }
         val missing = connection.missingPermissions()
         if (missing.isEmpty()) connection.connect()
         return missing
@@ -255,10 +427,24 @@ class ViewerViewModel(
      */
     fun latestJpeg(): ByteArray? = picture.value.jpeg
 
+    /**
+     * Whether the picture on screen is current enough to save, read from the state as it is now. The shutter calls this
+     * when it is tapped, so a tap that comes before the screen has been redrawn for a state change still sees the change.
+     */
+    fun isPictureCurrent(): Boolean {
+        val state = uiState.value
+        val quality = connectionQuality(state.network, state.session, state.connectionLost, state.frameStale)
+        return quality == ConnectionQuality.Streaming
+    }
+
     /** The user answered the permission prompt; the connector reports a denial as its own state. */
     fun onPermissionsAnswered() = connection.connect()
 
-    /** The app is on screen: use the scope's Wi-Fi if the phone is already on it, and run the session if it is up. */
+    /**
+     * The app is on screen: use the scope's Wi-Fi if the phone is already on it, and run the session if it is up. Not
+     * when the user left with Back and has not tapped Connect since ([userLeft]): then it only looks whether the phone
+     * is still on the scope's Wi-Fi, to say so on the Connect screen.
+     */
     fun onStart() {
         releaseJob?.cancel()
         releaseJob = null
@@ -266,7 +452,13 @@ class ViewerViewModel(
         val network = networkView.value.network
         val unconnected = network == ScopeNetwork.Idle || network is ScopeNetwork.Unavailable
         if (unconnected && cameraHostOverride == null) {
-            scope.launch { connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride)) }
+            if (userLeft.value) {
+                // The user chose to leave: only a Connect tap brings the viewer back. Look again whether the phone is
+                // still on the scope's Wi-Fi, since the user may have left it in settings meanwhile.
+                watchStillOnScopeWifi(settle = Duration.ZERO)
+            } else {
+                scope.launch { connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride)) }
+            }
         }
     }
 
@@ -281,11 +473,69 @@ class ViewerViewModel(
     fun onStop(changingConfigurations: Boolean) {
         if (changingConfigurations) return
         foreground.value = false
+        scopeWatch?.cancel()
         releaseJob?.cancel()
         releaseJob = scope.launch {
             delay(networkHold)
             releaseNetwork()
         }
+    }
+
+    /**
+     * The user left the viewer with Back: stop the session and give the scope's network back at once, so the phone
+     * returns to its normal Wi-Fi, and show the Connect screen in its idle state. Nothing starts again by itself: the
+     * network goes to Idle, which ends the viewer and clears the reconnect rule's "viewer was showing" memory, so a
+     * later loss is not asked for. The next Connect tap is a fresh connect. The app stays in front, so there is no
+     * hold timer.
+     *
+     * A network the user joined in Android's settings cannot be left by the app (since Android 10 `WifiManager.disconnect`
+     * always fails for apps), so the phone may stay on the scope's Wi-Fi. The app then does not take it again by itself,
+     * not even when it next comes to the front, until Connect is tapped ([userLeft]); the Connect screen says the
+     * phone is still on that Wi-Fi ([ViewerUiState.stillOnScopeWifi]).
+     */
+    fun leaveViewer() {
+        userLeft.value = true
+        stillOnScopeWifi.value = false
+        releaseNetwork()
+        if (cameraHostOverride == null) watchStillOnScopeWifi(settle = scopeWifiSettle)
+    }
+
+    private var scopeWatch: Job? = null
+
+    /**
+     * Keeps [stillOnScopeWifi] true to the phone's Wi-Fi while the Connect screen is up after the user left: waits
+     * [settle], asks whether the current Wi-Fi answers as the scope (without joining it), and keeps asking every
+     * [scopeWifiRecheck], so a network that was only being torn down, or that the user leaves in settings, clears the
+     * notice by itself. One missed answer changes nothing: it takes [SCOPE_WIFI_MISSES_TO_CLEAR] in a row to drop the
+     * notice, or to decide it should never have shown. It ends then, when Connect is tapped, and when the app leaves
+     * the screen (the next start asks again).
+     */
+    private fun watchStillOnScopeWifi(settle: Duration) {
+        scopeWatch?.cancel()
+        scopeWatch = scope.launch {
+            delay(settle)
+            var misses = 0
+            while (true) {
+                if (isOnScopeWifi()) {
+                    misses = 0
+                    stillOnScopeWifi.value = true
+                } else if (++misses >= SCOPE_WIFI_MISSES_TO_CLEAR) {
+                    stillOnScopeWifi.value = false
+                    break
+                }
+                delay(scopeWifiRecheck)
+            }
+        }
+    }
+
+    /** Whether the current Wi-Fi answers as the scope; false, with the error logged, when asking fails. */
+    private suspend fun isOnScopeWifi(): Boolean = try {
+        connection.isCurrentWifiScope(cameraAddressFor(cameraHostOverride))
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        log("Looking for the scope on the current Wi-Fi failed", e)
+        false
     }
 
     private fun releaseNetwork() {
@@ -368,12 +618,19 @@ class ViewerViewModel(
                         }
                     }
                 }
-                launch { session.battery.collect { battery.value = it } }
+                launch { session.battery.collect { reading -> battery.value = reading; warnIfLow(reading) } }
                 launch {
                     // The session's frames drop the oldest when this is slow, so a slow decode skips pictures.
                     session.frames.collect { received ->
                         pictures.decode(received)?.let { decoded ->
-                            picture.update { it.copy(frame = decoded, jpeg = received.jpeg, accel = received.accel) }
+                            picture.update {
+                                it.copy(
+                                    frame = decoded,
+                                    jpeg = received.jpeg,
+                                    accel = received.accel,
+                                    shown = it.shown + 1,
+                                )
+                            }
                         }
                     }
                 }
@@ -384,9 +641,18 @@ class ViewerViewModel(
                     session.stop()
                     sessionState.value = SessionState.Idle
                     picture.update { it.copy(framesPerSecond = 0.0) }
+                    // The scope's last reading says nothing once the session is over, and must not come back with the
+                    // next screen.
+                    battery.value = null
                 }
             }
         }
+    }
+
+    private fun warnIfLow(reading: Battery?) {
+        val step = lowBatteryStep(lowBatteryArmed, reading)
+        lowBatteryArmed = step.armed
+        if (step.show && reading != null) lowBatteryWarnings.trySend(reading.percent)
     }
 
     /**
@@ -428,6 +694,7 @@ class ViewerViewModel(
                     activeNetwork = container::activeNetwork,
                     log = { message, error -> Log.w("ViewerViewModel", message, error) },
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + handler),
+                    userLeft = container.userLeft,
                 )
             }
         }

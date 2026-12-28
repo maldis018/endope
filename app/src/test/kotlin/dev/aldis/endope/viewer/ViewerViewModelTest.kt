@@ -19,7 +19,18 @@ import dev.aldis.endope.protocol.SessionStats
 import dev.aldis.endope.protocol.SocketFactory
 import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
+import dev.aldis.endope.viewer.chrome.ConnectionQuality
+import dev.aldis.endope.viewer.chrome.connectionQuality
+import dev.aldis.endope.wifi.CurrentWifi
+import dev.aldis.endope.wifi.KnownScope
+import dev.aldis.endope.wifi.LinkEvents
+import dev.aldis.endope.wifi.LinkState
+import dev.aldis.endope.wifi.Registration
+import dev.aldis.endope.wifi.ScopeAccessPoint
+import dev.aldis.endope.wifi.ScopeLink
 import dev.aldis.endope.wifi.ScopeNetwork
+import dev.aldis.endope.wifi.WifiPlatform
+import dev.aldis.endope.wifi.toScopeNetwork
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -41,6 +52,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -63,7 +75,20 @@ private class FakeConnection : ScopeConnection {
     var releases = 0
     var probes = 0
 
+    /** Like the real connector, which reports Idle as soon as it is released. */
+    var releaseGoesIdle = false
+
     override fun missingPermissions() = permissions
+
+    /** False when the connector has no request for the lost network (an unapproved pair, a missing permission). */
+    var reconnectLive = true
+
+    override val isReconnecting get() = reconnectLive && state.value == ScopeNetwork.Lost
+    var retries = 0
+
+    override fun retryReconnect() {
+        retries++
+    }
 
     override fun connect() {
         connects++
@@ -71,12 +96,24 @@ private class FakeConnection : ScopeConnection {
 
     override fun release() {
         releases++
+        if (releaseGoesIdle) state.value = ScopeNetwork.Idle
     }
 
     override suspend fun useCurrentWifiIfScope(address: CameraAddress): Boolean {
         probes++
         delay(probeDelay)
         if (scopeOnCurrentWifi) state.value = ScopeNetwork.Connected(NET, null)
+        return scopeOnCurrentWifi
+    }
+
+    var scopeCheckDelay = 0.seconds
+    var scopeChecks = 0
+    var scopeCheckFailure: Exception? = null
+
+    override suspend fun isCurrentWifiScope(address: CameraAddress): Boolean {
+        scopeChecks++
+        delay(scopeCheckDelay)
+        scopeCheckFailure?.let { throw it }
         return scopeOnCurrentWifi
     }
 
@@ -192,7 +229,7 @@ class ViewerViewModelTest {
     private var activeNetwork: Network? = null
     private val logged = mutableListOf<String>()
 
-    private fun TestScope.viewModel() = ViewerViewModel(
+    private fun TestScope.viewModel(userLeft: UserLeft = UserLeft()) = ViewerViewModel(
         connection = connection,
         sessions = sessions,
         pictures = pictures,
@@ -202,6 +239,7 @@ class ViewerViewModelTest {
         scope = backgroundScope,
         networkHold = 60.seconds,
         retryAfterFailure = 3.seconds,
+        userLeft = userLeft,
     )
 
     @Test
@@ -776,6 +814,7 @@ class ViewerViewModelTest {
         val store = ViewModelStore()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val vm = ViewerViewModel(
+            userLeft = UserLeft(),
             connection = connection,
             sessions = sessions,
             pictures = pictures,
@@ -855,7 +894,7 @@ class ViewerViewModelTest {
     }
 
     @Test
-    fun `the battery reaches the UI state and is gone when the next session starts`() = runTest {
+    fun `the battery reaches the UI state and is gone when its session ends`() = runTest {
         val vm = streamingViewModel()
         assertNull(vm.uiState.value.battery)
 
@@ -865,7 +904,7 @@ class ViewerViewModelTest {
 
         connection.state.value = ScopeNetwork.Lost
         runCurrent()
-        assertEquals(63, vm.uiState.value.battery?.percent, "the last reading stays while reconnecting")
+        assertNull(vm.uiState.value.battery, "a reading from a session that is over is not kept")
 
         connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
         runCurrent()
@@ -956,6 +995,7 @@ class ViewerViewModelTest {
     fun `a save that is cancelled with the view model is not logged as a failure`() = runTest {
         val own = CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler))
         val vm = ViewerViewModel(
+            userLeft = UserLeft(),
             connection = connection,
             sessions = sessions,
             pictures = pictures,
@@ -1140,6 +1180,7 @@ class ViewerViewModelTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined + handler)
         val boom = SocketFactory { throw IllegalStateException("boom") }
         val vm = ViewerViewModel(
+            userLeft = UserLeft(),
             connection = connection.apply { state.value = SCOPE_WIFI },
             sessions = { _, address, sessionScope ->
                 ScopeViewerSession(ScopeSession(SessionConfig(address = address), boom, sessionScope))
@@ -1159,6 +1200,1062 @@ class ViewerViewModelTest {
             assertTrue((failed.session as SessionState.Failed).reason.contains("unexpected error"))
             assertEquals(emptyList(), uncaught)
             assertTrue("The scope session failed" in logged, "$logged")
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun ViewerUiState.screen() = screenFor(network, vpnBlocked, keepViewer, stillOnScopeWifi, reconnectBlocked)
+
+    @Test
+    fun `leaving the viewer stops the session, releases the network and shows the idle Connect screen`() = runTest {
+        connection.releaseGoesIdle = true
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+
+        vm.leaveViewer()
+        runCurrent()
+
+        assertEquals(1, connection.releases)
+        assertEquals(1, sessions.created[0].stops)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a network lost after leaving does not bring the viewer back or ask for the network`() = runTest {
+        connection.releaseGoesIdle = true
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.leaveViewer()
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        advanceTimeBy(120.seconds)
+
+        assertEquals(0, connection.connects, "no reconnect after the user left")
+        assertEquals(1, sessions.created.size, "no new session either")
+        assertFalse(vm.uiState.value.keepViewer)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `after leaving, Connect starts a fresh session with no picture or battery from the last one`() = runTest {
+        connection.releaseGoesIdle = true
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        sessions.created[0].battery.value = Battery(40, charging = false, sensorOk = true)
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        assertTrue(vm.uiState.value.frame != null)
+        vm.leaveViewer()
+        runCurrent()
+
+        connection.scopeOnCurrentWifi = true
+        vm.onConnectTapped()
+        runCurrent()
+
+        assertEquals(2, sessions.created.size)
+        assertEquals(1, sessions.created[1].starts)
+        assertNull(vm.uiState.value.frame)
+        assertNull(vm.uiState.value.battery)
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `leaving the mock camera's viewer drops its network too`() = runTest {
+        connection.releaseGoesIdle = true
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = FakeNetwork(7)
+        vm.onStart()
+        vm.onConnectTapped()
+        runCurrent()
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+
+        vm.leaveViewer()
+        runCurrent()
+
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+        assertEquals(1, sessions.created[0].stops)
+    }
+
+    /** Lets [duration] of virtual time pass and runs what is due at the end of it. */
+    private fun TestScope.passTime(duration: kotlin.time.Duration) {
+        advanceTimeBy(duration)
+        runCurrent()
+    }
+
+    @Test
+    fun `a stream that stays up is never lost`() = runTest {
+        val vm = streamingViewModel()
+
+        passTime(120.seconds)
+
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `reconnecting turns to lost after 30 seconds and not before`() = runTest {
+        val vm = streamingViewModel()
+
+        sessions.created[0].state.value = SessionState.Reconnecting
+        passTime(30.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.connectionLost, "29.999 seconds in")
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.connectionLost, "30 seconds in")
+    }
+
+    @Test
+    fun `a lost network counts as reconnecting for the same 30 seconds`() = runTest {
+        val vm = streamingViewModel()
+
+        connection.state.value = ScopeNetwork.Lost
+        passTime(29.seconds)
+        assertFalse(vm.uiState.value.connectionLost)
+
+        passTime(1.seconds)
+        assertTrue(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `the 30 seconds run on through a failed session that is started again`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+
+        session.state.value = SessionState.Reconnecting
+        passTime(20.seconds)
+        session.state.value = SessionState.Failed("no frames")
+        passTime(5.seconds)
+        session.state.value = SessionState.Connecting
+        passTime(5.seconds)
+
+        assertTrue(vm.uiState.value.connectionLost, "30 seconds after the first drop, whatever the states in between")
+    }
+
+    @Test
+    fun `frames coming back clear lost at once`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.state.value = SessionState.Reconnecting
+        passTime(45.seconds)
+        assertTrue(vm.uiState.value.connectionLost)
+
+        session.state.value = SessionState.Streaming
+        runCurrent()
+
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `frames coming back before 30 seconds reset the timer, and a second outage starts a fresh 30`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.state.value = SessionState.Reconnecting
+        passTime(25.seconds)
+
+        session.state.value = SessionState.Streaming
+        passTime(10.seconds)
+        session.state.value = SessionState.Reconnecting
+        passTime(29.seconds)
+        assertFalse(vm.uiState.value.connectionLost, "29 seconds into the second outage, 64 since the first drop")
+
+        passTime(1.seconds)
+        assertTrue(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `a second outage after a lost one needs a full 30 seconds again`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.state.value = SessionState.Reconnecting
+        passTime(40.seconds)
+        session.state.value = SessionState.Streaming
+        runCurrent()
+
+        session.state.value = SessionState.Reconnecting
+        passTime(29.seconds)
+
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `a link that is not running is not lost`() = runTest {
+        val vm = viewModel()
+
+        passTime(120.seconds)
+
+        assertFalse(vm.uiState.value.connectionLost, "nothing was ever started")
+    }
+
+    @Test
+    fun `the 30 seconds run on when the scope's Wi-Fi is lost and rejoined during the outage`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].state.value = SessionState.Reconnecting
+        passTime(20.seconds)
+
+        connection.state.value = ScopeNetwork.Lost
+        passTime(2.seconds)
+        connection.state.value = ScopeNetwork.Searching
+        passTime(2.seconds)
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        passTime(6.seconds - 1.milliseconds)
+        assertEquals(2, sessions.created.size, "the rejoined network got its own session")
+        assertFalse(vm.uiState.value.connectionLost, "29.999 seconds after the first drop")
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.connectionLost, "30 seconds after the first drop, not after the rejoin")
+    }
+
+    @Test
+    fun `a rejoin that streams again ends the outage`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].state.value = SessionState.Reconnecting
+        passTime(20.seconds)
+        connection.state.value = ScopeNetwork.Lost
+        passTime(2.seconds)
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+        sessions.created[1].state.value = SessionState.Streaming
+        passTime(60.seconds)
+
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `leaving the app during an outage ends it, and coming back starts a fresh 30 seconds`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].state.value = SessionState.Reconnecting
+        passTime(20.seconds)
+
+        vm.onStop(changingConfigurations = false)
+        passTime(1.seconds)
+        vm.onStart()
+        passTime(10.seconds)
+        assertFalse(vm.uiState.value.connectionLost, "31 seconds after the first drop, 10 after coming back")
+
+        passTime(20.seconds)
+        assertTrue(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `the network being given up ends the outage, and a later connect starts a fresh 30 seconds`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].state.value = SessionState.Reconnecting
+        passTime(20.seconds)
+
+        connection.state.value = ScopeNetwork.Idle
+        passTime(1.seconds)
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        passTime(24.seconds)
+        assertFalse(vm.uiState.value.connectionLost, "45 seconds after the first drop, 24 after the new connect")
+
+        passTime(6.seconds)
+        assertTrue(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `a VPN that blocks the sockets is not a lost connection`() = runTest {
+        val vm = viewModel()
+        connection.vpnBlocking = true
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+
+        passTime(60.seconds)
+
+        assertTrue(vm.uiState.value.vpnBlocked)
+        assertFalse(vm.uiState.value.connectionLost, "the Connect screen is up, not the viewer")
+    }
+
+    @Test
+    fun `a network lost that needs a permission the user was never asked for is not a lost connection`() = runTest {
+        val vm = streamingViewModel()
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+
+        connection.state.value = ScopeNetwork.Lost
+        passTime(60.seconds)
+
+        assertFalse(vm.uiState.value.keepViewer, "the viewer steps aside")
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `a picture turns stale 2 seconds after the newest one while the session still says streaming`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        assertFalse(vm.uiState.value.frameStale)
+
+        passTime(2.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.frameStale, "1.999 seconds after the picture")
+        assertEquals(SessionState.Streaming, vm.uiState.value.session)
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.frameStale, "2 seconds after the picture")
+    }
+
+    @Test
+    fun `each new picture clears the stale flag and restarts the 2 seconds`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        passTime(1500.milliseconds)
+
+        sessions.created[0].frames.emit(frame(2))
+        passTime(1999.milliseconds)
+        assertFalse(vm.uiState.value.frameStale, "3.499 seconds in, 1.999 after the newest picture")
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.frameStale)
+
+        sessions.created[0].frames.emit(frame(3))
+        runCurrent()
+        assertFalse(vm.uiState.value.frameStale, "a picture after a silence clears it at once")
+    }
+
+    @Test
+    fun `a frame that does not decode does not count as a new picture`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        passTime(1.seconds)
+
+        pictures.undecodableFrameId = 2
+        sessions.created[0].frames.emit(frame(2))
+        passTime(1.seconds)
+
+        assertTrue(vm.uiState.value.frameStale, "2 seconds after the last picture that was shown")
+    }
+
+    @Test
+    fun `numbers that change between pictures do not refresh a stale picture`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        passTime(1.seconds)
+
+        sessions.created[0].stats.value = SessionStats(15.0, 2, null)
+        passTime(1.seconds)
+
+        assertTrue(vm.uiState.value.frameStale, "the frame rate is not a picture")
+    }
+
+    @Test
+    fun `the picture is current at the instant the state changes, with no screen redraw needed`() = runTest {
+        val vm = streamingViewModel()
+        val session = sessions.created[0]
+        session.frames.emit(frame(1))
+        runCurrent()
+        assertTrue(vm.isPictureCurrent())
+
+        passTime(2.seconds)
+        assertFalse(vm.isPictureCurrent(), "stale as soon as the 2 seconds are up")
+
+        session.frames.emit(frame(2))
+        runCurrent()
+        assertTrue(vm.isPictureCurrent())
+
+        session.state.value = SessionState.Reconnecting
+        runCurrent()
+        assertFalse(vm.isPictureCurrent(), "the link is no longer streaming")
+    }
+
+    private fun ViewerUiState.quality() = connectionQuality(network, session, connectionLost, frameStale)
+
+    @Test
+    fun `the status follows a stale picture while the session still says streaming, and returns to live with frames`() =
+        runTest {
+            val vm = streamingViewModel()
+            sessions.created[0].frames.emit(frame(1))
+            runCurrent()
+            assertEquals(ConnectionQuality.Streaming, vm.uiState.value.quality())
+
+            passTime(2.seconds)
+            assertEquals(SessionState.Streaming, vm.uiState.value.session, "the session has not noticed yet")
+            assertEquals(ConnectionQuality.Reconnecting, vm.uiState.value.quality())
+
+            sessions.created[0].frames.emit(frame(2))
+            runCurrent()
+            assertEquals(ConnectionQuality.Streaming, vm.uiState.value.quality())
+        }
+
+    @Test
+    fun `the 30 seconds of connection lost start at the stale point when the camera goes quiet`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+
+        passTime(2.seconds + 30.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.connectionLost, "29.999 seconds after the picture turned stale")
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.connectionLost, "30 seconds after the picture turned stale")
+        assertEquals(ConnectionQuality.Lost, vm.uiState.value.quality())
+    }
+
+    @Test
+    fun `the stale point and the session noticing are one outage, not two`() = runTest {
+        val vm = streamingViewModel()
+        sessions.created[0].frames.emit(frame(1))
+        runCurrent()
+        passTime(10.seconds)
+        sessions.created[0].state.value = SessionState.Reconnecting
+
+        passTime(22.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.connectionLost, "31.999 seconds after the picture")
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.connectionLost, "32 seconds after the picture, 30 after it turned stale")
+    }
+
+    @Test
+    fun `a streaming session that never showed a picture is neither stale nor lost`() = runTest {
+        val vm = streamingViewModel()
+
+        passTime(120.seconds)
+
+        assertFalse(vm.uiState.value.frameStale)
+        assertFalse(vm.uiState.value.connectionLost)
+    }
+
+    /** The phone is on the scope's Wi-Fi from Android's settings, the viewer is up, and the user presses Back. */
+    private fun TestScope.leftWhileOnSettingsWifi(): ViewerViewModel {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen(), "the cold launch uses the scope's Wi-Fi")
+        vm.leaveViewer()
+        passTime(SCOPE_WIFI_SETTLE + 100.milliseconds)
+        return vm
+    }
+
+    @Test
+    fun `after Back the viewer does not return when the screen goes off and on while still on the scope's Wi-Fi`() =
+        runTest {
+            val vm = leftWhileOnSettingsWifi()
+            val probes = connection.probes
+
+            vm.onStop(changingConfigurations = false)
+            advanceTimeBy(5.seconds)
+            vm.onStart()
+            runCurrent()
+            vm.onStop(changingConfigurations = false)
+            vm.onStart()
+            advanceTimeBy(120.seconds)
+
+            assertEquals(probes, connection.probes, "no taking of the scope's Wi-Fi without a tap")
+            assertEquals(1, sessions.created.size)
+            assertEquals(ScreenChoice.Connect(ConnectMessage.StillOnScopeWifi), vm.uiState.value.screen())
+        }
+
+    @Test
+    fun `Connect after Back takes the scope's Wi-Fi again, and the next start does too`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+
+        vm.onConnectTapped()
+        runCurrent()
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(2, sessions.created.size)
+
+        // The tap cleared the user's choice: with the network dropped, the next start is the usual cold start.
+        connection.state.value = ScopeNetwork.Idle
+        runCurrent()
+        val probes = connection.probes
+        vm.onStop(changingConfigurations = false)
+        vm.onStart()
+        runCurrent()
+        assertEquals(probes + 1, connection.probes)
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `leaving the scope's Wi-Fi in settings after Back clears the notice at the next start`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+        assertTrue(vm.uiState.value.stillOnScopeWifi)
+
+        connection.scopeOnCurrentWifi = false
+        vm.onStop(changingConfigurations = false)
+        vm.onStart()
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `after Back with the phone no longer on the scope's Wi-Fi the Connect screen is the plain idle one`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        connection.scopeOnCurrentWifi = false
+
+        vm.leaveViewer()
+        runCurrent()
+
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a Connect tap that lands while the Wi-Fi check is in flight is not undone by its answer`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        connection.scopeCheckDelay = 200.milliseconds
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        vm.leaveViewer()
+        passTime(SCOPE_WIFI_SETTLE + 100.milliseconds)
+        assertEquals(1, connection.scopeChecks, "the check is on its way")
+
+        vm.onConnectTapped()
+        passTime(10.seconds)
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(1, connection.scopeChecks, "and nothing asks again once Connect was tapped")
+    }
+
+    @Test
+    fun `the notice waits for the settle time and is never shown for a network that goes away by itself`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+        vm.leaveViewer()
+        passTime(SCOPE_WIFI_SETTLE - 100.milliseconds)
+        assertEquals(0, connection.scopeChecks, "the network the app asked for may still be going")
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+
+        connection.scopeOnCurrentWifi = false
+        passTime(10.seconds)
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(2, connection.scopeChecks, "two noes in a row end the asking")
+    }
+
+    @Test
+    fun `the notice clears by itself when the phone leaves the scope's Wi-Fi while the app stays in front`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+        assertTrue(vm.uiState.value.stillOnScopeWifi)
+
+        passTime(SCOPE_WIFI_RECHECK * 3)
+        assertTrue(vm.uiState.value.stillOnScopeWifi, "still on it, still told so")
+
+        connection.scopeOnCurrentWifi = false
+        passTime(SCOPE_WIFI_RECHECK)
+        assertTrue(vm.uiState.value.stillOnScopeWifi, "one miss does not clear it")
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a miss between answers that say yes does not clear the notice, and the count starts again`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+
+        connection.scopeOnCurrentWifi = false
+        passTime(SCOPE_WIFI_RECHECK)
+        connection.scopeOnCurrentWifi = true
+        passTime(SCOPE_WIFI_RECHECK)
+        connection.scopeOnCurrentWifi = false
+        passTime(SCOPE_WIFI_RECHECK)
+        assertTrue(vm.uiState.value.stillOnScopeWifi, "two misses, but not in a row")
+
+        passTime(SCOPE_WIFI_RECHECK)
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+    }
+
+    @Test
+    fun `a first answer that misses does not hide the notice for good`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = false
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.leaveViewer()
+        passTime(SCOPE_WIFI_SETTLE + 100.milliseconds)
+
+        connection.scopeOnCurrentWifi = true
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertTrue(vm.uiState.value.stillOnScopeWifi)
+    }
+
+    @Test
+    fun `the Wi-Fi is not asked about while the app is off screen`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+
+        vm.onStop(changingConfigurations = false)
+        val checks = connection.scopeChecks
+        passTime(60.seconds)
+
+        assertEquals(checks, connection.scopeChecks)
+    }
+
+    @Test
+    fun `a failing Wi-Fi check is logged and the notice stays off`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        connection.scopeCheckFailure = java.net.SocketException("bind failed")
+        val vm = viewModel()
+        vm.onStart()
+        runCurrent()
+
+        vm.leaveViewer()
+        passTime(10.seconds)
+
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+        assertTrue("Looking for the scope on the current Wi-Fi failed" in logged, "$logged")
+        assertEquals(2, connection.scopeChecks)
+    }
+
+    @Test
+    fun `leaving the mock camera's viewer never asks whether the phone is on the scope's Wi-Fi`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = FakeNetwork(7)
+        vm.onStart()
+        vm.onConnectTapped()
+        runCurrent()
+
+        vm.leaveViewer()
+        passTime(30.seconds)
+
+        assertEquals(0, connection.scopeChecks, "the mock host is not the scope")
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a restart without a stop does not leave two Wi-Fi checks running`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+        val checks = connection.scopeChecks
+
+        vm.onStop(changingConfigurations = true)
+        vm.onStart()
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertEquals(checks + 2, connection.scopeChecks, "one at the start, one a recheck later")
+    }
+
+    @Test
+    fun `the user's Back outlives the view model, as when the activity was finished and the process lived on`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val userLeft = UserLeft()
+        val first = viewModel(userLeft)
+        first.onStart()
+        runCurrent()
+        first.leaveViewer()
+        first.onStop(changingConfigurations = false)
+        val probes = connection.probes
+
+        val second = viewModel(userLeft)
+        second.onStart()
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertEquals(probes, connection.probes, "the new view model does not take the scope's Wi-Fi")
+        assertEquals(ScreenChoice.Connect(ConnectMessage.StillOnScopeWifi), second.uiState.value.screen())
+        assertEquals(1, sessions.created.size)
+    }
+
+    @Test
+    fun `a lost network that needs a permission nobody asked for says connection lost, not reconnecting`() = runTest {
+        val vm = streamingViewModel()
+        connection.permissions = listOf("android.permission.NEARBY_WIFI_DEVICES")
+        connection.reconnectLive = false
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertTrue(vm.uiState.value.reconnectBlocked)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a lost network behind a VPN says reconnecting while the request is live, and connection lost when it is not`() =
+        runTest {
+            connection.vpnBlocking = true
+            val vm = viewModel()
+            connection.state.value = SCOPE_WIFI
+            vm.onStart()
+            runCurrent()
+            assertTrue(vm.uiState.value.vpnBlocked)
+
+            connection.state.value = ScopeNetwork.Lost
+            runCurrent()
+            assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), vm.uiState.value.screen(), "it is retrying")
+
+            connection.reconnectLive = false
+            connection.state.value = ScopeNetwork.Idle
+            runCurrent()
+            connection.state.value = ScopeNetwork.Lost
+            runCurrent()
+            assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), vm.uiState.value.screen(), "nothing is retrying")
+        }
+
+    @Test
+    fun `Wi-Fi coming back after being off shows reconnecting while the app asks for the network by itself`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+        runCurrent()
+        assertEquals(ScreenChoice.Connect(ConnectMessage.WifiOff), vm.uiState.value.screen())
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertFalse(vm.uiState.value.reconnectBlocked)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `Try again on the Reconnecting page uses a scope Wi-Fi the user joined meanwhile`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), vm.uiState.value.screen())
+        val probes = connection.probes
+        connection.scopeOnCurrentWifi = true
+
+        vm.onConnectTapped()
+        runCurrent()
+
+        assertEquals(probes + 1, connection.probes)
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `Try again with no scope Wi-Fi asks for the lost network again at once, and only then`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        val connects = connection.connects
+
+        vm.onConnectTapped()
+
+        assertEquals(1, connection.retries)
+        assertEquals(connects, connection.connects, "the reconnect is live, so no second request is started")
+    }
+
+    @Test
+    fun `Try again does not retry when a scope Wi-Fi was found or nothing is being retried`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        connection.scopeOnCurrentWifi = true
+        vm.onConnectTapped()
+        assertEquals(0, connection.retries, "the probe found the scope")
+
+        connection.scopeOnCurrentWifi = false
+        connection.reconnectLive = false
+        connection.state.value = ScopeNetwork.Idle
+        runCurrent()
+        val connects = connection.connects
+        vm.onConnectTapped()
+        assertEquals(0, connection.retries)
+        assertEquals(connects + 1, connection.connects, "a normal connect")
+    }
+
+    private fun low(percent: Int, charging: Boolean = false) = Battery(percent, charging, sensorOk = true)
+
+    private fun TestScope.collectWarnings(vm: ViewerViewModel): List<Int> {
+        val warnings = mutableListOf<Int>()
+        backgroundScope.launch { vm.lowBattery.collect { warnings += it } }
+        runCurrent()
+        return warnings
+    }
+
+    @Test
+    fun `the low-battery warning comes once while the scope stays low, in the same session`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+
+        listOf(20, 19, 18).forEach {
+            sessions.created[0].battery.value = low(it)
+            runCurrent()
+        }
+
+        assertEquals(listOf(20), warnings)
+    }
+
+    @Test
+    fun `a reconnect with a new session does not bring the warning back, and the old reading is dropped`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+        sessions.created[0].battery.value = low(15)
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertNull(vm.uiState.value.battery, "the old session's reading is not kept")
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+        sessions.created[1].battery.value = low(15)
+        runCurrent()
+
+        assertEquals(listOf(15), warnings)
+    }
+
+    @Test
+    fun `the warning comes back after a Connect tap`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+        sessions.created[0].battery.value = low(15)
+        runCurrent()
+
+        vm.onConnectTapped()
+        runCurrent()
+        sessions.created[1].battery.value = low(15)
+        runCurrent()
+
+        assertEquals(listOf(15, 15), warnings)
+    }
+
+    @Test
+    fun `the warning comes back after the level recovered, and a new view model starts armed`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+
+        listOf(low(15), low(30), low(15)).forEach {
+            sessions.created[0].battery.value = it
+            runCurrent()
+        }
+        assertEquals(listOf(15, 15), warnings)
+
+        val fresh = viewModel()
+        val freshWarnings = collectWarnings(fresh)
+        fresh.onStart()
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(3), "Suear-1234")
+        runCurrent()
+        sessions.created.last().battery.value = low(10)
+        runCurrent()
+        assertEquals(listOf(10), freshWarnings, "a cold start is a connect")
+    }
+
+    @Test
+    fun `no warning for a charging scope or a reading above the limit`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+
+        listOf(low(10, charging = true), low(21)).forEach {
+            sessions.created[0].battery.value = it
+            runCurrent()
+        }
+
+        assertEquals(emptyList(), warnings)
+    }
+}
+
+/** Android's side of [ScopeLink], recording what the link registers and letting a test deliver the callbacks. */
+private class RecordingPlatform : WifiPlatform<Network> {
+    var wifiEnabled = true
+    var stored: KnownScope? = null
+    var failNextRequest: RuntimeException? = null
+
+    class Request(val events: LinkEvents<Network>) : Registration {
+        var cancelled = false
+
+        override fun cancel() {
+            require(!cancelled) { "callback was not registered" }
+            cancelled = true
+        }
+    }
+
+    class Timer(private val action: () -> Unit) : Registration {
+        var cancelled = false
+
+        override fun cancel() {
+            cancelled = true
+        }
+
+        fun fire() {
+            if (!cancelled) action()
+        }
+    }
+
+    val requests = mutableListOf<Request>()
+    val timers = mutableListOf<Timer>()
+    val live get() = requests.filter { !it.cancelled }
+
+    override fun currentWifi(): CurrentWifi<Network>? = null
+
+    override fun isWifiEnabled() = wifiEnabled
+
+    override fun isGranted(permission: String) = true
+
+    override fun requestScope(
+        events: LinkEvents<Network>,
+        exact: ScopeAccessPoint?,
+        giveUpAfter: kotlin.time.Duration?,
+    ): Request {
+        failNextRequest?.let {
+            failNextRequest = null
+            throw it
+        }
+        return Request(events).also { requests += it }
+    }
+
+    override fun holdWifi(events: LinkEvents<Network>) = Request(events).also { requests += it }
+
+    override fun identify(network: Network, onIdentified: (ScopeAccessPoint) -> Unit) = Unit
+
+    override fun schedule(delay: kotlin.time.Duration, action: () -> Unit) = Timer(action).also { timers += it }
+
+    override fun loadKnownScope() = stored
+
+    override fun saveKnownScope(scope: KnownScope?) {
+        stored = scope
+    }
+}
+
+/** The real [ScopeLink] behind the view model's port, as [dev.aldis.endope.wifi.WifiConnector] puts it. */
+private class LinkConnection(platform: WifiPlatform<Network>) : ScopeConnection {
+    private val _state = MutableStateFlow<ScopeNetwork>(ScopeNetwork.Idle)
+    override val state: StateFlow<ScopeNetwork> = _state
+    private val link = ScopeLink(platform, sdkInt = 36) { change: LinkState<Network> -> _state.value = change.toScopeNetwork() }
+
+    override fun missingPermissions() = link.missingPermissions()
+
+    override val isReconnecting get() = link.isReconnecting
+
+    override fun retryReconnect() = link.retryNow()
+
+    override fun connect() = link.connect()
+
+    override fun release() = link.release()
+
+    override suspend fun useCurrentWifiIfScope(address: CameraAddress) = false
+
+    override suspend fun isCurrentWifiScope(address: CameraAddress) = false
+
+    override fun vpnBlocks(network: Network) = false
+}
+
+class ViewerWithRealLinkTest {
+    @Test
+    fun `Wi-Fi off and on twice keeps the reconnect re-arming and the viewer returns when the scope does`() {
+        val platform = RecordingPlatform()
+        platform.stored = KnownScope(ScopeAccessPoint("Suear-1b0b", "44:73:07:27:a1:9f"), approved = true, confirmed = true)
+        val sessions = FakeSessions()
+        // Unconfined, like Main.immediate on the main thread where WifiConnector delivers its callbacks: the view
+        // model reacts inside the link's own state change.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val connection = LinkConnection(platform)
+        val vm = ViewerViewModel(
+            userLeft = UserLeft(),
+            connection = connection,
+            sessions = sessions,
+            pictures = FakePictures(),
+            settingsStore = FakeSettingsStore(),
+            activeNetwork = { null },
+            log = { _, _ -> },
+            scope = scope,
+        )
+        fun screen() = vm.uiState.value.let { screenFor(it.network, it.vpnBlocked, it.keepViewer, it.stillOnScopeWifi, it.reconnectBlocked) }
+        try {
+            vm.onStart()
+            runBlocking { vm.onConnectTapped() }
+            assertEquals(ScopeNetwork.Searching, connection.state.value)
+            platform.live.single().events.onAvailable(FakeNetwork(1))
+            assertEquals(ScreenChoice.Viewer, screen())
+            assertEquals(1, sessions.created.size)
+
+            // Wi-Fi goes off: the network is lost, the reconnect is asked for, then the Wi-Fi state is reported.
+            platform.live.single().events.onLost(FakeNetwork(1))
+            assertEquals(ScopeNetwork.Lost, connection.state.value)
+            assertEquals(1, platform.live.size, "one reconnect request")
+            platform.wifiEnabled = false
+            platform.live.single().events.onWifiDisabled()
+            assertEquals(ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff), connection.state.value)
+            assertEquals(ScreenChoice.Connect(ConnectMessage.WifiOff), screen())
+
+            // Wi-Fi back: the app reconnects by itself and says so; the re-arm timer is live, and still works.
+            platform.wifiEnabled = true
+            platform.live.single().events.onWifiEnabled()
+            assertEquals(ScopeNetwork.Lost, connection.state.value)
+            assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screen())
+            assertEquals(1, platform.live.size)
+            val firstRequest = platform.live.single()
+            platform.timers.single { !it.cancelled }.fire()
+            assertEquals(ScopeNetwork.Lost, connection.state.value, "re-armed, not given up")
+            assertEquals(1, platform.live.size)
+            assertTrue(platform.live.single() !== firstRequest, "a fresh request was registered")
+            assertEquals(1, platform.timers.count { !it.cancelled }, "and the next re-arm is scheduled")
+
+            // A second Wi-Fi off and on.
+            platform.wifiEnabled = false
+            platform.live.single().events.onWifiDisabled()
+            assertEquals(ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff), connection.state.value)
+            platform.wifiEnabled = true
+            platform.live.single().events.onWifiEnabled()
+            assertEquals(ScopeNetwork.Lost, connection.state.value)
+            assertEquals(1, platform.live.size)
+            assertEquals(1, platform.timers.count { !it.cancelled })
+
+            // The scope is back.
+            platform.live.single().events.onAvailable(FakeNetwork(2))
+            assertEquals(ScreenChoice.Viewer, screen())
+            assertEquals(2, sessions.created.size, "a new session on the new network")
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `a reconnect that cannot be registered after Wi-Fi comes back says connection lost, with Try again, not reconnecting`() {
+        val platform = RecordingPlatform()
+        platform.stored = KnownScope(ScopeAccessPoint("Suear-1b0b", "44:73:07:27:a1:9f"), approved = true, confirmed = true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val connection = LinkConnection(platform)
+        val vm = ViewerViewModel(
+            userLeft = UserLeft(),
+            connection = connection,
+            sessions = FakeSessions(),
+            pictures = FakePictures(),
+            settingsStore = FakeSettingsStore(),
+            activeNetwork = { null },
+            log = { _, _ -> },
+            scope = scope,
+        )
+        fun screen() = vm.uiState.value.let {
+            screenFor(it.network, it.vpnBlocked, it.keepViewer, it.stillOnScopeWifi, it.reconnectBlocked)
+        }
+        try {
+            vm.onStart()
+            runBlocking { vm.onConnectTapped() }
+            platform.live.single().events.onAvailable(FakeNetwork(1))
+            platform.live.single().events.onLost(FakeNetwork(1))
+            platform.wifiEnabled = false
+            platform.live.single().events.onWifiDisabled()
+            assertEquals(ScreenChoice.Connect(ConnectMessage.WifiOff), screen())
+
+            platform.wifiEnabled = true
+            platform.failNextRequest = IllegalStateException("too many requests")
+            platform.requests.last { !it.cancelled }.events.onWifiEnabled()
+
+            assertEquals(ScopeNetwork.Lost, connection.state.value)
+            assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), screen(), "nothing is being retried")
+            assertTrue(platform.live.isEmpty())
         } finally {
             scope.cancel()
         }

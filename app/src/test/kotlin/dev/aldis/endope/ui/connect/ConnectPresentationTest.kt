@@ -16,6 +16,14 @@ class ConnectPresentationTest {
     }
 
     @Test
+    fun `still being on the scope's Wi-Fi offers Connect and a link to Wi-Fi settings`() {
+        val shown = connectPresentation(ConnectMessage.StillOnScopeWifi)
+        assertEquals(ConnectAction.Connect, shown.action)
+        assertEquals(ConnectHelper.WifiSettings, shown.helper)
+        assertTrue(shown.actionEnabled)
+    }
+
+    @Test
     fun `every failure or refusal says Try again`() {
         val failures = listOf(
             ConnectMessage.NotFound,
@@ -23,6 +31,7 @@ class ConnectPresentationTest {
             ConnectMessage.WifiOff,
             ConnectMessage.PermissionDenied,
             ConnectMessage.Lost,
+            ConnectMessage.Reconnecting,
             ConnectMessage.VpnBlocking,
         )
         failures.forEach { assertEquals(ConnectAction.TryAgain, connectPresentation(it).action, "$it") }
@@ -31,7 +40,7 @@ class ConnectPresentationTest {
     @Test
     fun `the button is disabled exactly while a request is in flight`() {
         assertFalse(connectPresentation(ConnectMessage.Searching).actionEnabled)
-        ConnectMessage.entries.filter { it != ConnectMessage.Searching }.forEach {
+        ConnectMessage.entries.filter { !it.busy }.forEach {
             assertTrue(connectPresentation(it).actionEnabled, "$it")
         }
     }
@@ -42,6 +51,7 @@ class ConnectPresentationTest {
         assertEquals(ConnectHelper.AppSettings, connectPresentation(ConnectMessage.PermissionDenied).helper)
         assertEquals(ConnectHelper.VpnSettings, connectPresentation(ConnectMessage.VpnBlocking).helper)
         val without = ConnectMessage.entries - setOf(
+            ConnectMessage.StillOnScopeWifi,
             ConnectMessage.WifiOff,
             ConnectMessage.PermissionDenied,
             ConnectMessage.VpnBlocking,
@@ -61,6 +71,10 @@ class ConnectPresentationTest {
                 (R.string.connect_status_permission_denied to R.string.connect_detail_permission_denied),
             ConnectMessage.Lost to (R.string.connect_status_lost to R.string.connect_detail_lost),
             ConnectMessage.VpnBlocking to (R.string.connect_status_vpn to R.string.connect_detail_vpn),
+            ConnectMessage.Reconnecting to
+                (R.string.connect_status_reconnecting to R.string.connect_detail_reconnecting),
+            ConnectMessage.StillOnScopeWifi to
+                (R.string.connect_status_on_scope_wifi to R.string.connect_detail_on_scope_wifi),
         )
         assertEquals(ConnectMessage.entries.toSet(), expected.keys, "every state is covered")
         expected.forEach { (message, copy) ->

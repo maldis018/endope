@@ -157,14 +157,63 @@ internal class ScopeLink<N : Any>(
     /** Set when an exact connect() for a confirmed pair found nothing: the next connect() uses the dialog once. */
     private var dialogNext = false
 
+    /** Above zero while [publishAfter] runs: changes of [state] are held back and published once, at its end. */
+    private var holdPublishing = 0
+    private var publishPending = false
+
     var state: LinkState<N> = LinkState.Idle
         get() = synchronized(lock) { field }
         private set(value) {
             if (field != value) {
                 field = value
-                onChange(value)
+                if (holdPublishing > 0) publishPending = true else onChange(value)
             }
         }
+
+    /**
+     * True while the network is Lost (or Wi-Fi is off meanwhile) and a request for it is registered and re-arming
+     * itself, so nothing needs doing to get the scope back. False in every other case: Connected again, given up, not
+     * asked for again (an unapproved pair, a missing permission), a request that failed to register, or released.
+     *
+     * It changes only together with a change of [state] that is published through `onChange`, never alone, because the
+     * screen reads it when a state arrives and nothing tells it about a change in between. A later change that drops
+     * or creates the request while the state stays the same must publish, or must carry the flag in the state.
+     */
+    val isReconnecting: Boolean
+        get() = synchronized(lock) {
+            attempt?.reconnecting == true && (state == LinkState.Lost || state == WIFI_OFF)
+        }
+
+    /**
+     * An explicit retry, such as the user's tap on Try again while the lost network is being asked for: registers the
+     * request afresh at once instead of waiting for the re-arm timer, with a full budget of [MAX_REARMS] re-arms, so
+     * taps never use up the budget the timer needs to keep trying. The give-up clock starts over with it, as it does
+     * when Wi-Fi comes back. A request that cannot be registered gives up with Unavailable(NotFound), as a failed
+     * re-arm does. Does nothing unless [isReconnecting] and the state is Lost; the automatic connect() on a loss
+     * stays a no-op.
+     */
+    fun retryNow(): Unit = synchronized(lock) {
+        if (state != LinkState.Lost || !isReconnecting) return
+        if (!reconnect()) state = LinkState.Unavailable(ScopeNetwork.Reason.NotFound)
+    }
+
+    /**
+     * Runs [block] with the changes of [state] held back, then publishes the state it ends in (if it changed). A
+     * reconnect is registered inside it: events that arrive during registration see the new state at once, and the
+     * listener, which may react by calling connect(), only hears of it when the reconnect is live and finds it there.
+     */
+    private fun publishAfter(block: () -> Unit) {
+        holdPublishing++
+        try {
+            block()
+        } finally {
+            holdPublishing--
+            if (holdPublishing == 0 && publishPending) {
+                publishPending = false
+                onChange(state)
+            }
+        }
+    }
 
     /** See [WifiConnector.missingPermissions]. */
     fun missingPermissions(): List<String> = synchronized(lock) {
@@ -178,7 +227,7 @@ internal class ScopeLink<N : Any>(
      */
     fun connect(): Unit = synchronized(lock) {
         if (state == LinkState.Searching || state is LinkState.Connected) return
-        if (attempt?.reconnecting == true && (state == LinkState.Lost || state == WIFI_OFF)) return
+        if (isReconnecting) return
         cancelAttempt()
 
         val joined = joinedScope()
@@ -283,11 +332,13 @@ internal class ScopeLink<N : Any>(
      * request is registered afresh when Wi-Fi comes back and every [REARM_EVERY] while Lost, [rearmsLeft] more times,
      * then gives up with Unavailable(NotFound). Skipped for an unapproved pair (its request would pop up a dialog on
      * its own) and without the permission; then connect() starts over. A request that fails is logged and leaves the
-     * state Lost with no request, since this runs in a network callback where an exception would end the app.
+     * state Lost with no request, since this runs in a network callback where an exception would end the app; that is
+     * what [isReconnecting] reports as false, so the screen asks for a tap instead of promising a retry. A re-arm that
+     * fails gives up with Unavailable(NotFound). Returns whether the request is live.
      */
-    private fun reconnect(rearmsLeft: Int = MAX_REARMS) {
-        val scope = known?.takeIf { it.approved } ?: return
-        if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty()) return
+    private fun reconnect(rearmsLeft: Int = MAX_REARMS): Boolean {
+        val scope = known?.takeIf { it.approved } ?: return false
+        if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty()) return false
         cancelAttempt()
         val next =
             Attempt(joinedNetwork = null, exact = scope.accessPoint, reconnecting = true, rearmsLeft = rearmsLeft)
@@ -297,9 +348,10 @@ internal class ScopeLink<N : Any>(
         } catch (e: RuntimeException) {
             attempt = null
             log("Could not ask for the lost scope network again", e)
-            return
+            return false
         }
         next.timer = platform.schedule(REARM_EVERY) { next.onRearmDue() }
+        return true
     }
 
     /**
@@ -337,8 +389,11 @@ internal class ScopeLink<N : Any>(
         override fun onLost(network: N) = whenLive {
             val current = state
             if (current is LinkState.Connected && current.network == network) {
-                state = LinkState.Lost
-                reconnect()
+                // A reconnect that is not live leaves Lost for connect() to deal with, as an unapproved pair does.
+                publishAfter {
+                    state = LinkState.Lost
+                    reconnect()
+                }
             }
         }
 
@@ -361,8 +416,10 @@ internal class ScopeLink<N : Any>(
             if (reconnecting && state == WIFI_OFF) {
                 // Cancelled first, so a reconnect skipped for a missing permission leaves connect() free to start over.
                 cancelAttempt()
-                state = LinkState.Lost
-                reconnect()
+                publishAfter {
+                    state = LinkState.Lost
+                    reconnect()
+                }
             }
         }
 
@@ -370,9 +427,8 @@ internal class ScopeLink<N : Any>(
         fun onRearmDue() = whenLive {
             if (state != LinkState.Lost) return@whenLive
             cancelAttempt()
-            if (rearmsLeft > 0) {
-                reconnect(rearmsLeft - 1)
-            } else {
+            // The budget is used up, or a fresh request could not be registered: give up, since nothing is waiting.
+            if (rearmsLeft == 0 || !reconnect(rearmsLeft - 1)) {
                 state = LinkState.Unavailable(ScopeNetwork.Reason.NotFound)
             }
         }

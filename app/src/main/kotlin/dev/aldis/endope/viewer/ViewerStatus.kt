@@ -5,7 +5,11 @@ import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.wifi.ScopeNetwork
 import java.util.Locale
 
-/** What the Connect screen tells the user. [busy] means a request is in flight, so the button must not start another. */
+/**
+ * What the Connect screen tells the user. [busy] means the user's own search is in flight, so the button is disabled
+ * and a second search is not started. [Reconnecting] is not busy: the app's own request is running, and the button
+ * (Try again) stays enabled to probe the current Wi-Fi and to ask again at once.
+ */
 enum class ConnectMessage(val busy: Boolean = false) {
     Idle,
     Searching(busy = true),
@@ -14,7 +18,13 @@ enum class ConnectMessage(val busy: Boolean = false) {
     WifiOff,
     PermissionDenied,
     Lost,
+
+    /** The lost network is being asked for again by the app itself, as when Wi-Fi came back; Try again probes the current Wi-Fi. */
+    Reconnecting,
     VpnBlocking,
+
+    /** The user left the viewer, but the phone is still on the scope's Wi-Fi, which only Android's settings can leave. */
+    StillOnScopeWifi,
 }
 
 /** Which screen to show for a network state. */
@@ -29,15 +39,31 @@ sealed interface ScreenChoice {
  *
  * A VPN that blocks the sockets ([vpnBlocked]) keeps the Connect screen up even on a connected network. While the
  * viewer is up ([keepViewer]) a search or a lost network keeps it in front, since the app is reconnecting by itself.
+ * A lost network the app is asking for again by itself, with no viewer to keep up (Wi-Fi was off and came back), says
+ * it is reconnecting; [reconnectBlocked] means nothing is being retried, so it says the connection is lost. With nothing requested,
+ * [stillOnScopeWifi] says the phone is on the scope's Wi-Fi after the user left the viewer.
  */
-fun screenFor(network: ScopeNetwork, vpnBlocked: Boolean = false, keepViewer: Boolean = false): ScreenChoice =
+fun screenFor(
+    network: ScopeNetwork,
+    vpnBlocked: Boolean = false,
+    keepViewer: Boolean = false,
+    stillOnScopeWifi: Boolean = false,
+    reconnectBlocked: Boolean,
+): ScreenChoice =
     when (network) {
         is ScopeNetwork.Connected ->
             if (vpnBlocked) ScreenChoice.Connect(ConnectMessage.VpnBlocking) else ScreenChoice.Viewer
-        ScopeNetwork.Idle -> ScreenChoice.Connect(ConnectMessage.Idle)
+        ScopeNetwork.Idle ->
+            ScreenChoice.Connect(if (stillOnScopeWifi) ConnectMessage.StillOnScopeWifi else ConnectMessage.Idle)
         ScopeNetwork.Searching ->
             if (keepViewer) ScreenChoice.Viewer else ScreenChoice.Connect(ConnectMessage.Searching)
-        ScopeNetwork.Lost -> if (keepViewer) ScreenChoice.Viewer else ScreenChoice.Connect(ConnectMessage.Lost)
+        ScopeNetwork.Lost -> when {
+            keepViewer -> ScreenChoice.Viewer
+            // Nothing is asking for the network again (a permission is missing, the pair is not approved, the request
+            // could not be registered) or the user left the viewer: the user has to act.
+            reconnectBlocked -> ScreenChoice.Connect(ConnectMessage.Lost)
+            else -> ScreenChoice.Connect(ConnectMessage.Reconnecting)
+        }
         is ScopeNetwork.Unavailable -> ScreenChoice.Connect(
             when (network.reason) {
                 ScopeNetwork.Reason.PermissionDenied -> ConnectMessage.PermissionDenied
@@ -49,20 +75,39 @@ fun screenFor(network: ScopeNetwork, vpnBlocked: Boolean = false, keepViewer: Bo
     }
 
 /** The short state word in the viewer's readout. */
-enum class ReadoutLabel { Connecting, Live, Reconnecting, Stopped, Failed, CannotDecode }
+enum class ReadoutLabel { Connecting, Live, Reconnecting, ConnectionLost, Stopped, Failed, CannotDecode }
 
 /**
  * The state word for the readout. Without a network the viewer is waiting for it to come back. Frames that arrive but
  * never decode would otherwise read as a healthy stream over a black screen, so they get their own word.
+ *
+ * A streaming session whose picture went [frameStale] reads as reconnecting, as the session will moments later.
+ *
+ * Once the view model says the connection is [connectionLost] (the link has been won back for too long), the words for
+ * connecting and reconnecting become [ReadoutLabel.ConnectionLost]; a failure keeps its own word, which has the reason.
  */
 fun readoutLabel(
     network: ScopeNetwork,
     session: SessionState,
     hasPicture: Boolean,
     decodeFailures: Long,
+    connectionLost: Boolean = false,
+    frameStale: Boolean = false,
+): ReadoutLabel = readoutLabelBeforeLoss(network, session, hasPicture, decodeFailures, frameStale).let { label ->
+    val winningBack = label == ReadoutLabel.Connecting || label == ReadoutLabel.Reconnecting
+    if (connectionLost && winningBack) ReadoutLabel.ConnectionLost else label
+}
+
+private fun readoutLabelBeforeLoss(
+    network: ScopeNetwork,
+    session: SessionState,
+    hasPicture: Boolean,
+    decodeFailures: Long,
+    frameStale: Boolean,
 ): ReadoutLabel = when {
     network !is ScopeNetwork.Connected -> ReadoutLabel.Reconnecting
     session == SessionState.Streaming && !hasPicture && decodeFailures > 0 -> ReadoutLabel.CannotDecode
+    session == SessionState.Streaming && frameStale -> ReadoutLabel.Reconnecting
     else -> when (session) {
         SessionState.Idle -> ReadoutLabel.Stopped
         SessionState.Connecting -> ReadoutLabel.Connecting

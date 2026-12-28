@@ -11,17 +11,26 @@ import kotlin.test.assertTrue
 
 private fun connected() = ScopeNetwork.Connected(FakeNetwork(1), ssid = "Suear-1234")
 
+/** [screenFor] with the connector's retrying left on, as in the common case; a test passes [reconnectBlocked] to change it. */
+private fun screen(
+    network: ScopeNetwork,
+    vpnBlocked: Boolean = false,
+    keepViewer: Boolean = false,
+    stillOnScopeWifi: Boolean = false,
+    reconnectBlocked: Boolean = false,
+) = screenFor(network, vpnBlocked, keepViewer, stillOnScopeWifi, reconnectBlocked)
+
 class ViewerStatusTest {
     @Test
     fun `the viewer replaces the Connect screen only once the network is connected`() {
-        assertEquals(ScreenChoice.Viewer, screenFor(connected()))
+        assertEquals(ScreenChoice.Viewer, screen(connected()))
         val others = listOf(
             ScopeNetwork.Idle,
             ScopeNetwork.Searching,
             ScopeNetwork.Lost,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound),
         )
-        others.forEach { assertTrue(screenFor(it) is ScreenChoice.Connect, "$it") }
+        others.forEach { assertTrue(screen(it) is ScreenChoice.Connect, "$it") }
     }
 
     @Test
@@ -29,15 +38,34 @@ class ViewerStatusTest {
         val expected = mapOf(
             ScopeNetwork.Idle to ConnectMessage.Idle,
             ScopeNetwork.Searching to ConnectMessage.Searching,
-            ScopeNetwork.Lost to ConnectMessage.Lost,
+            ScopeNetwork.Lost to ConnectMessage.Reconnecting,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.PermissionDenied) to ConnectMessage.PermissionDenied,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound) to ConnectMessage.NotFound,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.Declined) to ConnectMessage.Declined,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff) to ConnectMessage.WifiOff,
         )
         expected.forEach { (network, message) ->
-            assertEquals(ScreenChoice.Connect(message), screenFor(network), "$network")
+            assertEquals(ScreenChoice.Connect(message), screen(network), "$network")
         }
+    }
+
+    @Test
+    fun `a lost network the app asks for again by itself says reconnecting, and connection lost only when it cannot`() {
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screen(ScopeNetwork.Lost))
+        assertEquals(
+            ScreenChoice.Connect(ConnectMessage.Lost),
+            screen(ScopeNetwork.Lost, reconnectBlocked = true),
+            "nothing is being retried",
+        )
+        assertEquals(ScreenChoice.Viewer, screen(ScopeNetwork.Lost, keepViewer = true, reconnectBlocked = true))
+    }
+
+    @Test
+    fun `an idle network shows the still-on-the-scope notice only when asked`() {
+        assertEquals(ScreenChoice.Connect(ConnectMessage.StillOnScopeWifi), screen(ScopeNetwork.Idle, stillOnScopeWifi = true))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), screen(ScopeNetwork.Idle, stillOnScopeWifi = false))
+        assertEquals(ScreenChoice.Viewer, screen(connected(), stillOnScopeWifi = true), "the notice never covers a viewer")
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screen(ScopeNetwork.Searching, stillOnScopeWifi = true))
     }
 
     @Test
@@ -64,6 +92,27 @@ class ViewerStatusTest {
     }
 
     @Test
+    fun `a streaming session over a stale picture reads as reconnecting`() {
+        val net = connected()
+        assertEquals(ReadoutLabel.Reconnecting, readoutLabel(net, SessionState.Streaming, true, 0, frameStale = true))
+        assertEquals(ReadoutLabel.Live, readoutLabel(net, SessionState.Streaming, true, 0, frameStale = false))
+        assertEquals(ReadoutLabel.Stopped, readoutLabel(net, SessionState.Idle, true, 0, frameStale = true))
+        assertEquals(ReadoutLabel.Failed, readoutLabel(net, SessionState.Failed("x"), true, 0, frameStale = true))
+        assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(net, SessionState.Streaming, true, 0, true, true))
+    }
+
+    @Test
+    fun `a lost connection replaces the connecting and reconnecting words and nothing else`() {
+        val net = connected()
+        assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(net, SessionState.Reconnecting, true, 0, true))
+        assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(net, SessionState.Connecting, true, 0, true))
+        assertEquals(ReadoutLabel.ConnectionLost, readoutLabel(ScopeNetwork.Lost, SessionState.Streaming, true, 0, true))
+        assertEquals(ReadoutLabel.Live, readoutLabel(net, SessionState.Streaming, true, 0, true))
+        assertEquals(ReadoutLabel.Failed, readoutLabel(net, SessionState.Failed("x"), true, 0, true), "keeps its reason")
+        assertEquals(ReadoutLabel.Stopped, readoutLabel(net, SessionState.Idle, true, 0, true))
+    }
+
+    @Test
     fun `frames that arrive but never decode are called out instead of reading as live`() {
         val net = connected()
         assertEquals(ReadoutLabel.CannotDecode, readoutLabel(net, SessionState.Streaming, false, 5))
@@ -75,18 +124,18 @@ class ViewerStatusTest {
 
     @Test
     fun `a VPN that blocks the scope keeps the Connect screen over a connected network`() {
-        assertEquals(ScreenChoice.Connect(ConnectMessage.VpnBlocking), screenFor(connected(), vpnBlocked = true))
-        assertEquals(ScreenChoice.Viewer, screenFor(connected(), vpnBlocked = false))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.VpnBlocking), screen(connected(), vpnBlocked = true))
+        assertEquals(ScreenChoice.Viewer, screen(connected(), vpnBlocked = false))
     }
 
     @Test
     fun `a search or a lost network keeps the viewer in front only while it was showing`() {
-        assertEquals(ScreenChoice.Viewer, screenFor(ScopeNetwork.Lost, keepViewer = true))
-        assertEquals(ScreenChoice.Viewer, screenFor(ScopeNetwork.Searching, keepViewer = true))
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), screenFor(ScopeNetwork.Lost, keepViewer = false))
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screenFor(ScopeNetwork.Searching))
+        assertEquals(ScreenChoice.Viewer, screen(ScopeNetwork.Lost, keepViewer = true))
+        assertEquals(ScreenChoice.Viewer, screen(ScopeNetwork.Searching, keepViewer = true))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screen(ScopeNetwork.Lost, keepViewer = false))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screen(ScopeNetwork.Searching))
         val failed = ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound)
-        assertEquals(ScreenChoice.Connect(ConnectMessage.NotFound), screenFor(failed, keepViewer = true))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.NotFound), screen(failed, keepViewer = true))
     }
 
     @Test
