@@ -176,6 +176,7 @@ Using the existing C client on the phone:
 
 - `INTERNET`, `ACCESS_NETWORK_STATE`, `ACCESS_WIFI_STATE`, `CHANGE_NETWORK_STATE`.
 - `NEARBY_WIFI_DEVICES` (API 33 and up, with `neverForLocation`) for `WifiNetworkSpecifier`; on API 29 to 32 that needs `ACCESS_FINE_LOCATION` instead. Asked for only when the user taps Connect, and only if the phone is not already on the scope's network.
+- `ACCESS_LOCAL_NETWORK` (API 37 and up) for any traffic to the scope, even when the phone is already on its network. Without it Android drops the packets (UDP sends fail with EPERM), which first showed on an Android 17 phone on 2026-12-28. Asked for together with the one above, when the user taps Connect; both are in the Nearby devices group, so there is one prompt at most.
 - No camera, storage, or microphone permissions. (The Suear app asks for camera and location; this app does not need the camera one.)
 
 ## Testing strategy

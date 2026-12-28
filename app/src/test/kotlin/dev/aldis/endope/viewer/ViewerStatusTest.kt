@@ -3,6 +3,7 @@ package dev.aldis.endope.viewer
 import android.net.FakeNetwork
 import dev.aldis.endope.protocol.CameraAddress
 import dev.aldis.endope.protocol.SessionState
+import dev.aldis.endope.wifi.BlockCause
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -14,11 +15,11 @@ private fun connected() = ScopeNetwork.Connected(FakeNetwork(1), ssid = "Suear-1
 /** [screenFor] with the connector's retrying left on, as in the common case; a test passes [reconnectBlocked] to change it. */
 private fun screen(
     network: ScopeNetwork,
-    vpnBlocked: Boolean = false,
+    blocked: BlockCause? = null,
     keepViewer: Boolean = false,
     stillOnScopeWifi: Boolean = false,
     reconnectBlocked: Boolean = false,
-) = screenFor(network, vpnBlocked, keepViewer, stillOnScopeWifi, reconnectBlocked)
+) = screenFor(network, blocked, keepViewer, stillOnScopeWifi, reconnectBlocked)
 
 class ViewerStatusTest {
     @Test
@@ -124,8 +125,17 @@ class ViewerStatusTest {
 
     @Test
     fun `a VPN that blocks the scope keeps the Connect screen over a connected network`() {
-        assertEquals(ScreenChoice.Connect(ConnectMessage.VpnBlocking), screen(connected(), vpnBlocked = true))
-        assertEquals(ScreenChoice.Viewer, screen(connected(), vpnBlocked = false))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.VpnBlocking), screen(connected(), blocked = BlockCause.Vpn))
+        assertEquals(ScreenChoice.Viewer, screen(connected(), blocked = null))
+    }
+
+    @Test
+    fun `a block without a VPN never says VPN`() {
+        assertEquals(
+            ScreenChoice.Connect(ConnectMessage.PermissionDenied),
+            screen(connected(), blocked = BlockCause.LocalNetworkPermission),
+        )
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Blocked), screen(connected(), blocked = BlockCause.Unknown))
     }
 
     @Test
@@ -139,11 +149,11 @@ class ViewerStatusTest {
     }
 
     @Test
-    fun `a bind refused by the system is recognized as a VPN block and other failures are not`() {
-        assertTrue(isVpnBlockFailure("network unavailable: Binding socket to network 102 failed: EPERM"))
-        assertTrue(isVpnBlockFailure("network unavailable: Operation not permitted"))
-        assertFalse(isVpnBlockFailure("network unavailable: Network is unreachable"))
-        assertFalse(isVpnBlockFailure("unexpected error: java.lang.IllegalStateException"))
+    fun `a bind refused by the system is recognized as a block and other failures are not`() {
+        assertTrue(isBlockedFailure("network unavailable: Binding socket to network 102 failed: EPERM"))
+        assertTrue(isBlockedFailure("network unavailable: Operation not permitted"))
+        assertFalse(isBlockedFailure("network unavailable: Network is unreachable"))
+        assertFalse(isBlockedFailure("unexpected error: java.lang.IllegalStateException"))
     }
 
     @Test

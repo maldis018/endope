@@ -9,6 +9,7 @@ import kotlin.test.assertTrue
 private const val NEARBY = "android.permission.NEARBY_WIFI_DEVICES"
 private const val FINE = "android.permission.ACCESS_FINE_LOCATION"
 private const val COARSE = "android.permission.ACCESS_COARSE_LOCATION"
+private const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
 
 class ScopeSsidTest {
     @Test
@@ -71,5 +72,37 @@ class ScopeSsidTest {
     fun `missingSpecifierPermissions ignores permissions of other API levels`() {
         assertEquals(listOf(NEARBY), missingSpecifierPermissions(33) { it == FINE })
         assertEquals(listOf(FINE), missingSpecifierPermissions(29) { it == NEARBY })
+    }
+
+    @Test
+    fun `the local network permission is only asked for from API 37`() {
+        assertNull(localNetworkPermission(29))
+        assertNull(localNetworkPermission(36))
+        assertEquals(LOCAL, localNetworkPermission(37))
+        assertEquals(LOCAL, localNetworkPermission(38))
+    }
+
+    @Test
+    fun `local traffic counts as denied only from API 37 without the permission`() {
+        assertFalse(localNetworkDenied(36) { false })
+        assertTrue(localNetworkDenied(37) { it == NEARBY })
+        assertFalse(localNetworkDenied(37) { it == LOCAL })
+    }
+
+    @Test
+    fun `missingScopePermissions adds the local network permission to what joining needs`() {
+        assertEquals(listOf(NEARBY, LOCAL), missingScopePermissions(37, joined = false) { false })
+        assertEquals(listOf(LOCAL), missingScopePermissions(37, joined = false) { it == NEARBY })
+        assertEquals(listOf(NEARBY), missingScopePermissions(37, joined = false) { it == LOCAL })
+        assertEquals(emptyList(), missingScopePermissions(37, joined = false) { true })
+        assertEquals(listOf(LOCAL), missingScopePermissions(37, joined = true) { false })
+    }
+
+    @Test
+    fun `missingScopePermissions below API 37 is what joining needs, and nothing once joined`() {
+        assertEquals(listOf(NEARBY), missingScopePermissions(36, joined = false) { false })
+        assertEquals(listOf(FINE), missingScopePermissions(29, joined = false) { false })
+        assertEquals(emptyList(), missingScopePermissions(36, joined = false) { it == NEARBY })
+        assertEquals(emptyList(), missingScopePermissions(36, joined = true) { false })
     }
 }

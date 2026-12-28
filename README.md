@@ -23,6 +23,7 @@ Not included: video recording (planned), an in-app gallery, accounts, ads, analy
 - Android 10 (API 29) or newer.
 - A Suear Wi-Fi scope. Endope looks for a network named `Suear-XXXX` and the scope at `192.168.1.1`.
 - An active VPN can block the connection to the scope; Endope tells you when that happens.
+- On Android 17 and newer, Endope needs the Nearby devices permission to reach the scope at all. It asks when you tap Connect.
 
 ## Install
 

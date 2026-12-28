@@ -56,6 +56,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.Lost -> R.string.connect_status_lost
         ConnectMessage.Reconnecting -> R.string.connect_status_reconnecting
         ConnectMessage.VpnBlocking -> R.string.connect_status_vpn
+        ConnectMessage.Blocked -> R.string.connect_status_blocked
         ConnectMessage.StillOnScopeWifi -> R.string.connect_status_on_scope_wifi
     },
     detail = when (message) {
@@ -68,6 +69,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.Lost -> R.string.connect_detail_lost
         ConnectMessage.Reconnecting -> R.string.connect_detail_reconnecting
         ConnectMessage.VpnBlocking -> R.string.connect_detail_vpn
+        ConnectMessage.Blocked -> R.string.connect_detail_blocked
         ConnectMessage.StillOnScopeWifi -> R.string.connect_detail_on_scope_wifi
     },
     action = when (message) {
@@ -82,6 +84,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.Lost,
         ConnectMessage.Reconnecting,
         ConnectMessage.VpnBlocking,
+        ConnectMessage.Blocked,
         -> ConnectAction.TryAgain
     },
     actionEnabled = !message.busy,
@@ -95,6 +98,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.Declined,
         ConnectMessage.Lost,
         ConnectMessage.Reconnecting,
+        ConnectMessage.Blocked,
         -> null
     },
 )

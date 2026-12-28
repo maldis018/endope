@@ -28,6 +28,7 @@ import dev.aldis.endope.wifi.LinkState
 import dev.aldis.endope.wifi.Registration
 import dev.aldis.endope.wifi.ScopeAccessPoint
 import dev.aldis.endope.wifi.ScopeLink
+import dev.aldis.endope.wifi.BlockCause
 import dev.aldis.endope.wifi.ScopeNetwork
 import dev.aldis.endope.wifi.WifiPlatform
 import dev.aldis.endope.wifi.toScopeNetwork
@@ -68,9 +69,13 @@ private class FakeConnection : ScopeConnection {
     override val state = MutableStateFlow<ScopeNetwork>(ScopeNetwork.Idle)
     var permissions = emptyList<String>()
     var scopeOnCurrentWifi = false
-    var vpnBlocking = false
+    /** Why binding a socket is refused, or null when it isn't. */
+    var bindBlocked: BlockCause? = null
+
+    /** What a refusal in a running session is put down to. */
+    var sessionBlock = BlockCause.Unknown
     var probeDelay = 0.seconds
-    var vpnFailures = 0
+    var bindFailures = 0
     var connects = 0
     var releases = 0
     var probes = 0
@@ -117,12 +122,14 @@ private class FakeConnection : ScopeConnection {
         return scopeOnCurrentWifi
     }
 
-    override fun vpnBlocks(network: Network): Boolean {
-        if (vpnFailures > 0) {
-            vpnFailures--
+    override fun blockCause() = sessionBlock
+
+    override fun blockedBy(network: Network): BlockCause? {
+        if (bindFailures > 0) {
+            bindFailures--
             throw java.net.SocketException("bind failed")
         }
-        return vpnBlocking
+        return bindBlocked
     }
 }
 
@@ -377,12 +384,13 @@ class ViewerViewModelTest {
         runCurrent()
 
         assertEquals(2, sessions.created[0].starts)
-        assertFalse(vm.uiState.value.vpnBlocked)
+        assertNull(vm.uiState.value.blocked)
     }
 
     @Test
     fun `a bind refused by a VPN is shown as such and not retried`() = runTest {
         val vm = viewModel()
+        connection.sessionBlock = BlockCause.Vpn
         connection.state.value = SCOPE_WIFI
         vm.onStart()
         runCurrent()
@@ -390,26 +398,26 @@ class ViewerViewModelTest {
         sessions.created[0].state.value = SessionState.Failed("network unavailable: Binding socket failed: EPERM")
         advanceTimeBy(60.seconds)
 
-        assertTrue(vm.uiState.value.vpnBlocked)
+        assertEquals(BlockCause.Vpn, vm.uiState.value.blocked)
         assertEquals(1, sessions.created[0].starts)
     }
 
     @Test
     fun `a VPN found before connecting stops the session from starting until the user tries again`() = runTest {
         val vm = viewModel()
-        connection.vpnBlocking = true
+        connection.bindBlocked = BlockCause.Vpn
         connection.state.value = SCOPE_WIFI
         vm.onStart()
         runCurrent()
 
-        assertTrue(vm.uiState.value.vpnBlocked)
+        assertEquals(BlockCause.Vpn, vm.uiState.value.blocked)
         assertEquals(0, sessions.created.size)
 
-        connection.vpnBlocking = false
+        connection.bindBlocked = null
         assertEquals(emptyList(), vm.onConnectTapped())
         runCurrent()
 
-        assertFalse(vm.uiState.value.vpnBlocked)
+        assertNull(vm.uiState.value.blocked)
         assertEquals(1, sessions.created.size)
     }
 
@@ -433,8 +441,94 @@ class ViewerViewModelTest {
 
         assertEquals(connection.permissions, vm.onConnectTapped())
         assertEquals(0, connection.connects)
+        connection.permissions = emptyList()
         vm.onPermissionsAnswered()
+        runCurrent()
         assertEquals(1, connection.connects)
+    }
+
+    @Test
+    fun `once the permission is granted the scope's Wi-Fi is used without asking for a network`() = runTest {
+        val vm = viewModel()
+        // Android 17 without the local network permission: the phone is on the scope's Wi-Fi, but the probe can't reach it.
+        connection.permissions = listOf("android.permission.ACCESS_LOCAL_NETWORK")
+        assertEquals(connection.permissions, vm.onConnectTapped())
+
+        connection.permissions = emptyList()
+        connection.scopeOnCurrentWifi = true
+        vm.onPermissionsAnswered()
+        runCurrent()
+
+        assertTrue(vm.uiState.value.network is ScopeNetwork.Connected)
+        assertEquals(0, connection.connects, "a request would show the system dialog for nothing")
+    }
+
+    @Test
+    fun `a denied permission goes to the connector, which reports it, without another probe`() = runTest {
+        val vm = viewModel()
+        connection.permissions = listOf("android.permission.ACCESS_LOCAL_NETWORK")
+        vm.onConnectTapped()
+
+        vm.onPermissionsAnswered()
+        runCurrent()
+
+        assertEquals(1, connection.connects)
+        assertEquals(1, connection.probes, "only the one from the tap")
+    }
+
+    @Test
+    fun `a tap while the answered prompt is being acted on does nothing`() = runTest {
+        val vm = viewModel()
+        connection.probeDelay = 1.seconds
+        vm.onPermissionsAnswered()
+        runCurrent()
+
+        assertEquals(emptyList(), vm.onConnectTapped())
+        assertEquals(1, connection.probes)
+        advanceTimeBy(2.seconds)
+        assertEquals(1, connection.connects)
+
+        vm.onConnectTapped()
+        assertEquals(2, connection.probes, "taps count again afterwards")
+    }
+
+    @Test
+    fun `a session refused by the system is put down to the cause the connector names, not to a VPN`() = runTest {
+        val vm = viewModel()
+        connection.sessionBlock = BlockCause.LocalNetworkPermission
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        sessions.created[0].state.value = SessionState.Failed("network unavailable: sendto failed: EPERM")
+        advanceTimeBy(60.seconds)
+
+        assertEquals(BlockCause.LocalNetworkPermission, vm.uiState.value.blocked)
+        assertEquals(1, sessions.created[0].starts, "retrying never helps")
+        assertFalse(vm.uiState.value.keepViewer)
+    }
+
+    @Test
+    fun `Try again on a network blocked by a missing permission asks for it and then starts the session`() = runTest {
+        val vm = viewModel()
+        connection.bindBlocked = BlockCause.LocalNetworkPermission
+        connection.permissions = listOf("android.permission.ACCESS_LOCAL_NETWORK")
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+
+        assertEquals(connection.permissions, vm.onConnectTapped())
+        runCurrent()
+        assertEquals(0, sessions.created.size)
+
+        connection.permissions = emptyList()
+        connection.bindBlocked = null
+        vm.onPermissionsAnswered()
+        runCurrent()
+
+        assertNull(vm.uiState.value.blocked)
+        assertEquals(1, sessions.created.size)
+        assertEquals(0, connection.connects)
     }
 
     @Test
@@ -660,11 +754,11 @@ class ViewerViewModelTest {
     @Test
     fun `a lost network behind a VPN message is not requested and the message stays`() = runTest {
         val vm = viewModel()
-        connection.vpnBlocking = true
+        connection.bindBlocked = BlockCause.Vpn
         connection.state.value = SCOPE_WIFI
         vm.onStart()
         runCurrent()
-        assertTrue(vm.uiState.value.vpnBlocked)
+        assertEquals(BlockCause.Vpn, vm.uiState.value.blocked)
 
         connection.state.value = ScopeNetwork.Lost
         runCurrent()
@@ -676,7 +770,7 @@ class ViewerViewModelTest {
     @Test
     fun `a session that could not even be set up is tried again after a pause`() = runTest {
         val vm = viewModel()
-        connection.vpnFailures = 1
+        connection.bindFailures = 1
         connection.state.value = SCOPE_WIFI
         vm.onStart()
         runCurrent()
@@ -793,19 +887,19 @@ class ViewerViewModelTest {
     @Test
     fun `a VPN message does not outlive the network it was about`() = runTest {
         val vm = viewModel()
-        connection.vpnBlocking = true
+        connection.bindBlocked = BlockCause.Vpn
         connection.state.value = SCOPE_WIFI
         vm.onStart()
         runCurrent()
-        assertTrue(vm.uiState.value.vpnBlocked)
+        assertEquals(BlockCause.Vpn, vm.uiState.value.blocked)
 
-        connection.vpnBlocking = false
+        connection.bindBlocked = null
         connection.state.value = ScopeNetwork.Lost
         runCurrent()
         connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
         runCurrent()
 
-        assertFalse(vm.uiState.value.vpnBlocked)
+        assertNull(vm.uiState.value.blocked)
         assertEquals(1, sessions.created.size)
     }
 
@@ -1205,7 +1299,7 @@ class ViewerViewModelTest {
         }
     }
 
-    private fun ViewerUiState.screen() = screenFor(network, vpnBlocked, keepViewer, stillOnScopeWifi, reconnectBlocked)
+    private fun ViewerUiState.screen() = screenFor(network, blocked, keepViewer, stillOnScopeWifi, reconnectBlocked)
 
     @Test
     fun `leaving the viewer stops the session, releases the network and shows the idle Connect screen`() = runTest {
@@ -1464,13 +1558,13 @@ class ViewerViewModelTest {
     @Test
     fun `a VPN that blocks the sockets is not a lost connection`() = runTest {
         val vm = viewModel()
-        connection.vpnBlocking = true
+        connection.bindBlocked = BlockCause.Vpn
         connection.state.value = SCOPE_WIFI
         vm.onStart()
 
         passTime(60.seconds)
 
-        assertTrue(vm.uiState.value.vpnBlocked)
+        assertEquals(BlockCause.Vpn, vm.uiState.value.blocked)
         assertFalse(vm.uiState.value.connectionLost, "the Connect screen is up, not the viewer")
     }
 
@@ -1889,12 +1983,12 @@ class ViewerViewModelTest {
     @Test
     fun `a lost network behind a VPN says reconnecting while the request is live, and connection lost when it is not`() =
         runTest {
-            connection.vpnBlocking = true
+            connection.bindBlocked = BlockCause.Vpn
             val vm = viewModel()
             connection.state.value = SCOPE_WIFI
             vm.onStart()
             runCurrent()
-            assertTrue(vm.uiState.value.vpnBlocked)
+            assertEquals(BlockCause.Vpn, vm.uiState.value.blocked)
 
             connection.state.value = ScopeNetwork.Lost
             runCurrent()
@@ -2148,7 +2242,9 @@ private class LinkConnection(platform: WifiPlatform<Network>) : ScopeConnection 
 
     override suspend fun isCurrentWifiScope(address: CameraAddress) = false
 
-    override fun vpnBlocks(network: Network) = false
+    override fun blockedBy(network: Network): BlockCause? = null
+
+    override fun blockCause() = BlockCause.Unknown
 }
 
 class ViewerWithRealLinkTest {
@@ -2171,7 +2267,7 @@ class ViewerWithRealLinkTest {
             log = { _, _ -> },
             scope = scope,
         )
-        fun screen() = vm.uiState.value.let { screenFor(it.network, it.vpnBlocked, it.keepViewer, it.stillOnScopeWifi, it.reconnectBlocked) }
+        fun screen() = vm.uiState.value.let { screenFor(it.network, it.blocked, it.keepViewer, it.stillOnScopeWifi, it.reconnectBlocked) }
         try {
             vm.onStart()
             runBlocking { vm.onConnectTapped() }
@@ -2238,7 +2334,7 @@ class ViewerWithRealLinkTest {
             scope = scope,
         )
         fun screen() = vm.uiState.value.let {
-            screenFor(it.network, it.vpnBlocked, it.keepViewer, it.stillOnScopeWifi, it.reconnectBlocked)
+            screenFor(it.network, it.blocked, it.keepViewer, it.stillOnScopeWifi, it.reconnectBlocked)
         }
         try {
             vm.onStart()

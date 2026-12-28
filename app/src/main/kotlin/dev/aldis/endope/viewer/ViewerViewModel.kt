@@ -16,6 +16,7 @@ import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.viewer.chrome.ConnectionQuality
 import dev.aldis.endope.viewer.chrome.connectionQuality
 import dev.aldis.endope.viewer.chrome.lowBatteryStep
+import dev.aldis.endope.wifi.BlockCause
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
@@ -82,7 +83,7 @@ internal val SCOPE_WIFI_RECHECK = 3.seconds
  */
 internal const val SCOPE_WIFI_MISSES_TO_CLEAR = 2
 
-/** How long to wait before starting a session again after it failed for a reason other than a VPN. */
+/** How long to wait before starting a session again after it failed, unless the system blocked it. */
 private val RETRY_AFTER_FAILURE = 3.seconds
 
 /**
@@ -93,7 +94,8 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property frame the newest decoded picture, or null before the first one of this run.
  * @property framesPerSecond complete frames per second the session received over the last two seconds.
  * @property decodeFailures frames that arrived but did not decode and were skipped.
- * @property vpnBlocked a VPN refuses to let the app bind to the scope's network.
+ * @property blocked why the system refuses the app's traffic to the scope (a VPN, a missing permission), or null when
+ * it doesn't.
  * @property connectionLost the viewer has been kept up without the link streaming for [CONNECTION_LOST_AFTER]:
  * the network lost, searched for or rejoined, the session not yet started, connecting, reconnecting or failed, or a
  * streaming session whose picture went [frameStale], all counted as one outage from its first moment. It is not set
@@ -122,7 +124,7 @@ data class ViewerUiState(
     val frame: ImageBitmap?,
     val framesPerSecond: Double,
     val decodeFailures: Long = 0,
-    val vpnBlocked: Boolean = false,
+    val blocked: BlockCause? = null,
     val connectionLost: Boolean = false,
     val frameStale: Boolean = false,
     val stillOnScopeWifi: Boolean = false,
@@ -139,7 +141,7 @@ private data class NetworkView(val network: ScopeNetwork, val viewerShown: Boole
 
 /** The flags and the battery reading the UI state takes from separate flows. */
 private data class LinkExtras(
-    val vpnBlocked: Boolean,
+    val blocked: BlockCause?,
     val reconnectDeclined: Boolean,
     val battery: Battery?,
     val connectionLost: Boolean,
@@ -166,7 +168,7 @@ private data class Picture(
  *
  * The session runs while the app is in the foreground and the scope's network is up: [onStart] and [onStop] flip the
  * foreground flag and the session follows, stopping with its sockets closed before the next one starts. A session
- * that fails is started again after a pause, except when a VPN is the cause, which waits for the user.
+ * that fails is started again after a pause, except when the system blocks it (a VPN), which waits for the user.
  *
  * The scope's LED follows [ViewerSettings.lightOn]: sent each time the session starts streaming, then on each change.
  * [updateSettings] goes through [settingsStore], and the UI state shows what the store holds.
@@ -199,7 +201,7 @@ class ViewerViewModel(
     private val foreground = MutableStateFlow(false)
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
     private val picture = MutableStateFlow(Picture())
-    private val vpnBlocked = MutableStateFlow(false)
+    private val blocked = MutableStateFlow<BlockCause?>(null)
     private val battery = MutableStateFlow<Battery?>(null)
 
     /**
@@ -280,8 +282,8 @@ class ViewerViewModel(
         networkView,
         sessionState,
         frameStale,
-        combine(foreground, vpnBlocked, reconnectDeclined) { foreground, vpn, declined ->
-            foreground && !vpn && !declined
+        combine(foreground, blocked, reconnectDeclined) { foreground, blocked, declined ->
+            foreground && blocked == null && !declined
         },
     ) { view, session, stale, viewerWanted ->
         viewerWanted && view.viewerShown &&
@@ -304,12 +306,12 @@ class ViewerViewModel(
         sessionState,
         picture,
         combine(
-            vpnBlocked,
+            blocked,
             reconnectDeclined,
             battery,
             connectionLost,
             frameStale,
-        ) { vpn, declined, level, lost, stale -> LinkExtras(vpn, declined, level, lost, stale) },
+        ) { blocked, declined, level, lost, stale -> LinkExtras(blocked, declined, level, lost, stale) },
         combine(
             pictures.failures,
             failuresBefore,
@@ -317,19 +319,19 @@ class ViewerViewModel(
             stillOnScopeWifi,
         ) { failures, before, settings, still -> StoredState(failures - before, settings, still) },
     ) { view, session, picture, extras, (failures, settings, stillOnScope) ->
-        val (vpn, declined, battery, lost, stale) = extras
+        val (blocked, declined, battery, lost, stale) = extras
         ViewerUiState(
             network = view.network,
             session = session,
             frame = picture.frame,
             framesPerSecond = picture.framesPerSecond,
             decodeFailures = failures,
-            vpnBlocked = vpn,
+            blocked = blocked,
             connectionLost = lost,
             frameStale = stale,
             stillOnScopeWifi = stillOnScope,
             reconnectBlocked = userLeft.value || !connection.isReconnecting,
-            keepViewer = view.viewerShown && !vpn && !declined,
+            keepViewer = view.viewerShown && blocked == null && !declined,
             battery = battery,
             accel = picture.accel,
             framesDropped = picture.framesDropped,
@@ -351,11 +353,12 @@ class ViewerViewModel(
             ) { network, foreground, _ -> network.takeIf { foreground } }
                 .collectLatest { network -> if (network != null) runSessionSafely(network) }
         }
-        // A network lost while the viewer is in front is asked for again, without waiting for a tap, unless a VPN is
-        // the problem or the request needs a permission the user was never asked for (the probe needs none).
+        // A network lost while the viewer is in front is asked for again, without waiting for a tap, unless the
+        // system blocks the app (a VPN) or the request needs a permission the user was never asked for (the probe needs
+        // none below API 37, so the app can get this far without it).
         scope.launch {
-            combine(networkView, foreground, vpnBlocked) { view, foreground, vpn ->
-                view.network == ScopeNetwork.Lost && view.viewerShown && foreground && !vpn
+            combine(networkView, foreground, blocked) { view, foreground, blocked ->
+                view.network == ScopeNetwork.Lost && view.viewerShown && foreground && blocked == null
             }.distinctUntilChanged().collect { lostInFront ->
                 if (!lostInFront) {
                     reconnectDeclined.value = false
@@ -393,6 +396,10 @@ class ViewerViewModel(
             return emptyList()
         }
         if (networkView.value.network is ScopeNetwork.Connected) {
+            if (blocked.value == BlockCause.LocalNetworkPermission) {
+                val missing = connection.missingPermissions()
+                if (missing.isNotEmpty()) return missing
+            }
             retry()
             return emptyList()
         }
@@ -437,8 +444,27 @@ class ViewerViewModel(
         return quality == ConnectionQuality.Streaming
     }
 
-    /** The user answered the permission prompt; the connector reports a denial as its own state. */
-    fun onPermissionsAnswered() = connection.connect()
+    /**
+     * The user answered the permission prompt; the connector reports a denial as its own state. The current Wi-Fi is
+     * probed again first: from API 37 the probe before the prompt could not reach the scope without the permission, and
+     * asking for a network the phone is already on would show the system dialog for nothing.
+     */
+    fun onPermissionsAnswered() {
+        if (tapInFlight) return
+        tapInFlight = true
+        scope.launch {
+            try {
+                when {
+                    networkView.value.network is ScopeNetwork.Connected -> retry()
+                    connection.missingPermissions().isEmpty() &&
+                        connection.useCurrentWifiIfScope(cameraAddressFor(cameraHostOverride)) -> Unit
+                    else -> connection.connect()
+                }
+            } finally {
+                tapInFlight = false
+            }
+        }
+    }
 
     /**
      * The app is on screen: use the scope's Wi-Fi if the phone is already on it, and run the session if it is up. Not
@@ -580,9 +606,10 @@ class ViewerViewModel(
 
     /** Runs one session on [network] until this coroutine is cancelled, then stops it and waits for its sockets. */
     private suspend fun runSession(network: Network) {
-        vpnBlocked.value = false
-        if (connection.vpnBlocks(network)) {
-            vpnBlocked.value = true
+        blocked.value = null
+        connection.blockedBy(network)?.let { cause ->
+            log("The system refuses to bind a socket to the scope's network: $cause", null)
+            blocked.value = cause
             awaitCancellation()
         }
         coroutineScope {
@@ -602,8 +629,10 @@ class ViewerViewModel(
                     session.state.collectLatest { state ->
                         sessionState.value = state
                         if (state is SessionState.Failed) {
-                            if (isVpnBlockFailure(state.reason)) {
-                                vpnBlocked.value = true
+                            if (isBlockedFailure(state.reason)) {
+                                val cause = connection.blockCause()
+                                log("The system refuses the session's traffic: $cause (${state.reason})", null)
+                                blocked.value = cause
                             } else {
                                 delay(retryAfterFailure)
                                 session.start()
