@@ -117,10 +117,7 @@ data class ViewerUiState(
     val settings: ViewerSettings = ViewerSettings(),
 )
 
-/**
- * The network state with whether the viewer has been showing: set on Connected, kept through a search, a loss and Wi-Fi
- * being turned off, and cleared when the request ends in any other way.
- */
+/** The network state with whether the viewer has been showing: set on Connected, cleared when the request fails. */
 private data class NetworkView(val network: ScopeNetwork, val viewerShown: Boolean)
 
 /** The flags and the battery reading the UI state takes from separate flows. */
@@ -215,11 +212,7 @@ class ViewerViewModel(
             network,
             viewerShown = when (network) {
                 is ScopeNetwork.Connected -> true
-                // Wi-Fi turned off while the lost network is being asked for again: the Wi-Fi off page shows, and the
-                // viewer comes back, reconnecting, when Wi-Fi does. Any other end of the request leaves the viewer.
-                is ScopeNetwork.Unavailable ->
-                    network.reason == ScopeNetwork.Reason.WifiOff && previous.viewerShown
-                ScopeNetwork.Idle -> false
+                ScopeNetwork.Idle, is ScopeNetwork.Unavailable -> false
                 ScopeNetwork.Searching, ScopeNetwork.Lost -> previous.viewerShown
             },
         )
@@ -260,7 +253,7 @@ class ViewerViewModel(
             foreground && !vpn && !declined
         },
     ) { view, session, stale, viewerWanted ->
-        viewerWanted && view.viewerShown && view.network !is ScopeNetwork.Unavailable &&
+        viewerWanted && view.viewerShown &&
             connectionQuality(view.network, session, frameStale = stale) != ConnectionQuality.Streaming
     }.distinctUntilChanged().transformLatest { reconnecting ->
         emit(false)
