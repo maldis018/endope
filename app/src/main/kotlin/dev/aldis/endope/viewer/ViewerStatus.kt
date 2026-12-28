@@ -5,7 +5,11 @@ import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.wifi.ScopeNetwork
 import java.util.Locale
 
-/** What the Connect screen tells the user. [busy] means a request is in flight, so the button must not start another. */
+/**
+ * What the Connect screen tells the user. [busy] means the user's own search is in flight, so the button is disabled
+ * and a second search is not started. [Reconnecting] is not busy: the app's own request is running, and the button
+ * (Try again) stays enabled to probe the current Wi-Fi and to ask again at once.
+ */
 enum class ConnectMessage(val busy: Boolean = false) {
     Idle,
     Searching(busy = true),
@@ -55,7 +59,8 @@ fun screenFor(
             if (keepViewer) ScreenChoice.Viewer else ScreenChoice.Connect(ConnectMessage.Searching)
         ScopeNetwork.Lost -> when {
             keepViewer -> ScreenChoice.Viewer
-            // Not asking again by itself (a permission is missing, or a VPN is in the way): the user has to act.
+            // Nothing is asking for the network again (a permission is missing, the pair is not approved, the request
+            // could not be registered) or the user left the viewer: the user has to act.
             reconnectBlocked -> ScreenChoice.Connect(ConnectMessage.Lost)
             else -> ScreenChoice.Connect(ConnectMessage.Reconnecting)
         }

@@ -27,7 +27,8 @@ enum class ConnectHelper { WifiSettings, AppSettings, VpnSettings }
  * @property headline the short title for the state
  * @property detail the one line of advice under it
  * @property action the main button
- * @property actionEnabled false while a request is in flight, so a second one is not started
+ * @property actionEnabled false only while a search the user started is in flight, so a second one is not started;
+ *   Reconnecting keeps Try again enabled, which probes the current Wi-Fi and asks for the lost network again at once
  * @property helper the optional link to a system settings page, or null when nothing outside the app can help
  */
 data class ConnectPresentation(

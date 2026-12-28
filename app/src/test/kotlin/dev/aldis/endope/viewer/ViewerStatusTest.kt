@@ -55,7 +55,7 @@ class ViewerStatusTest {
         assertEquals(
             ScreenChoice.Connect(ConnectMessage.Lost),
             screen(ScopeNetwork.Lost, reconnectBlocked = true),
-            "a missing permission or a VPN: nothing is being retried",
+            "nothing is being retried",
         )
         assertEquals(ScreenChoice.Viewer, screen(ScopeNetwork.Lost, keepViewer = true, reconnectBlocked = true))
     }
