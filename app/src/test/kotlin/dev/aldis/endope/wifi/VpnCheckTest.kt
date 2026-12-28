@@ -5,6 +5,7 @@ import java.net.DatagramSocket
 import java.net.SocketException
 import java.time.Duration
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
@@ -54,5 +55,17 @@ class VpnCheckTest {
         assertTimeoutPreemptively(Duration.ofSeconds(5)) {
             assertFalse(bindingRefused({ throw outer }, ::errnoOf, EPERM))
         }
+    }
+
+    @Test
+    fun `a refusal is only put down to a VPN when one is active`() {
+        assertEquals(BlockCause.Vpn, blockCause(localNetworkDenied = false, vpnActive = true))
+        assertEquals(BlockCause.Unknown, blockCause(localNetworkDenied = false, vpnActive = false))
+    }
+
+    @Test
+    fun `a missing local network permission is named first, with or without a VPN`() {
+        assertEquals(BlockCause.LocalNetworkPermission, blockCause(localNetworkDenied = true, vpnActive = false))
+        assertEquals(BlockCause.LocalNetworkPermission, blockCause(localNetworkDenied = true, vpnActive = true))
     }
 }

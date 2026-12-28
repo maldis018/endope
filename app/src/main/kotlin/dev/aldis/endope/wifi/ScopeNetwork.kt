@@ -38,7 +38,7 @@ sealed interface ScopeNetwork {
     data object Lost : ScopeNetwork
 
     enum class Reason {
-        /** The permission the request needs is not granted. */
+        /** A permission needed to request the scope's network, or to talk to the scope once on it, is not granted. */
         PermissionDenied,
 
         /**

@@ -10,6 +10,7 @@ import dev.aldis.endope.protocol.ScopeSession
 import dev.aldis.endope.protocol.SessionConfig
 import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.protocol.SessionStats
+import dev.aldis.endope.wifi.BlockCause
 import dev.aldis.endope.wifi.ScopeNetwork
 import dev.aldis.endope.wifi.WifiConnector
 import dev.aldis.endope.wifi.scopeSocketFactory
@@ -53,8 +54,11 @@ interface ScopeConnection {
     /** True when the current Wi-Fi answers as the scope, without joining it or changing [state]. */
     suspend fun isCurrentWifiScope(address: CameraAddress): Boolean
 
-    /** True when a VPN stops sockets from being bound to [network]. */
-    fun vpnBlocks(network: Network): Boolean
+    /** Why the system stops sockets from being bound to [network], or null when it doesn't. */
+    fun blockedBy(network: Network): BlockCause?
+
+    /** The cause of a refusal the session just ran into ([isBlockedFailure]). */
+    fun blockCause(): BlockCause
 }
 
 /** One [ScopeSession] as the view model uses it. */
@@ -104,7 +108,9 @@ class WifiScopeConnection(private val connector: WifiConnector) : ScopeConnectio
 
     override suspend fun isCurrentWifiScope(address: CameraAddress) = connector.currentWifiIsScope(address)
 
-    override fun vpnBlocks(network: Network) = connector.vpnBlocks(network)
+    override fun blockedBy(network: Network) = connector.blockedBy(network)
+
+    override fun blockCause() = connector.blockCause()
 }
 
 class ScopeViewerSession(private val session: ScopeSession) : ViewerSession {

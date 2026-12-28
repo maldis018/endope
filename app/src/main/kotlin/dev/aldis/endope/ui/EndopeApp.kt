@@ -18,8 +18,8 @@ import kotlinx.coroutines.launch
  * Root of the app UI: the Connect screen until the scope's network is up, then the viewer.
  *
  * Tapping Connect first checks whether the phone is already on the scope's Wi-Fi; if not, it asks for the runtime
- * permissions the connector still needs, if any. Whatever the answer, the connector is then asked for the network: it
- * reports a denied permission as its own state, which the Connect screen shows.
+ * permissions the connector still needs, if any. The view model takes it from the answer
+ * ([ViewerViewModel.onPermissionsAnswered]); a denied permission comes back as a state the Connect screen shows.
  */
 @Composable
 fun EndopeApp(viewModel: ViewerViewModel, modifier: Modifier = Modifier) {
@@ -28,7 +28,7 @@ fun EndopeApp(viewModel: ViewerViewModel, modifier: Modifier = Modifier) {
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         viewModel.onPermissionsAnswered()
     }
-    when (val screen = screenFor(state.network, state.vpnBlocked, state.keepViewer, state.stillOnScopeWifi, state.reconnectBlocked)) {
+    when (val screen = screenFor(state.network, state.blocked, state.keepViewer, state.stillOnScopeWifi, state.reconnectBlocked)) {
         is ScreenChoice.Connect -> ConnectScreen(
             message = screen.message,
             onConnect = {

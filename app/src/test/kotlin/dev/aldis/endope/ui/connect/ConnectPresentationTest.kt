@@ -33,6 +33,7 @@ class ConnectPresentationTest {
             ConnectMessage.Lost,
             ConnectMessage.Reconnecting,
             ConnectMessage.VpnBlocking,
+            ConnectMessage.Blocked,
         )
         failures.forEach { assertEquals(ConnectAction.TryAgain, connectPresentation(it).action, "$it") }
     }
@@ -71,6 +72,7 @@ class ConnectPresentationTest {
                 (R.string.connect_status_permission_denied to R.string.connect_detail_permission_denied),
             ConnectMessage.Lost to (R.string.connect_status_lost to R.string.connect_detail_lost),
             ConnectMessage.VpnBlocking to (R.string.connect_status_vpn to R.string.connect_detail_vpn),
+            ConnectMessage.Blocked to (R.string.connect_status_blocked to R.string.connect_detail_blocked),
             ConnectMessage.Reconnecting to
                 (R.string.connect_status_reconnecting to R.string.connect_detail_reconnecting),
             ConnectMessage.StillOnScopeWifi to

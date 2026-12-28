@@ -217,7 +217,7 @@ internal class ScopeLink<N : Any>(
 
     /** See [WifiConnector.missingPermissions]. */
     fun missingPermissions(): List<String> = synchronized(lock) {
-        if (joinedScope() != null) emptyList() else missingSpecifierPermissions(sdkInt, platform::isGranted)
+        missingScopePermissions(sdkInt, joined = joinedScope() != null, platform::isGranted)
     }
 
     /**
@@ -231,6 +231,10 @@ internal class ScopeLink<N : Any>(
         cancelAttempt()
 
         val joined = joinedScope()
+        if (missingScopePermissions(sdkInt, joined != null, platform::isGranted).isNotEmpty()) {
+            state = LinkState.Unavailable(ScopeNetwork.Reason.PermissionDenied)
+            return
+        }
         if (joined != null) {
             val (network, name) = joined
             val held = Attempt(joinedNetwork = network)
@@ -239,8 +243,6 @@ internal class ScopeLink<N : Any>(
             return
         }
         when {
-            missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty() ->
-                state = LinkState.Unavailable(ScopeNetwork.Reason.PermissionDenied)
             !platform.isWifiEnabled() -> state = LinkState.Unavailable(ScopeNetwork.Reason.WifiOff)
             else -> {
                 val exact = known?.accessPoint?.takeUnless { dialogNext }
@@ -338,7 +340,7 @@ internal class ScopeLink<N : Any>(
      */
     private fun reconnect(rearmsLeft: Int = MAX_REARMS): Boolean {
         val scope = known?.takeIf { it.approved } ?: return false
-        if (missingSpecifierPermissions(sdkInt, platform::isGranted).isNotEmpty()) return false
+        if (missingScopePermissions(sdkInt, joined = false, platform::isGranted).isNotEmpty()) return false
         cancelAttempt()
         val next =
             Attempt(joinedNetwork = null, exact = scope.accessPoint, reconnecting = true, rearmsLeft = rearmsLeft)

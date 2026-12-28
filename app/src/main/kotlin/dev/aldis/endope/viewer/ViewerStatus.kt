@@ -2,6 +2,7 @@ package dev.aldis.endope.viewer
 
 import dev.aldis.endope.protocol.CameraAddress
 import dev.aldis.endope.protocol.SessionState
+import dev.aldis.endope.wifi.BlockCause
 import dev.aldis.endope.wifi.ScopeNetwork
 import java.util.Locale
 
@@ -23,6 +24,9 @@ enum class ConnectMessage(val busy: Boolean = false) {
     Reconnecting,
     VpnBlocking,
 
+    /** The system refuses the app's traffic to the scope, and the app can't tell why. */
+    Blocked,
+
     /** The user left the viewer, but the phone is still on the scope's Wi-Fi, which only Android's settings can leave. */
     StillOnScopeWifi,
 }
@@ -37,22 +41,27 @@ sealed interface ScreenChoice {
 /**
  * The viewer replaces the Connect screen once the scope's network is up; every other state shows a message.
  *
- * A VPN that blocks the sockets ([vpnBlocked]) keeps the Connect screen up even on a connected network. While the
- * viewer is up ([keepViewer]) a search or a lost network keeps it in front, since the app is reconnecting by itself.
+ * A system that refuses the app's traffic ([blocked], for the cause) keeps the Connect screen up even on a connected
+ * network. While the viewer is up ([keepViewer]) a search or a lost network keeps it in front, since the app is reconnecting by itself.
  * A lost network the app is asking for again by itself, with no viewer to keep up (Wi-Fi was off and came back), says
  * it is reconnecting; [reconnectBlocked] means nothing is being retried, so it says the connection is lost. With nothing requested,
  * [stillOnScopeWifi] says the phone is on the scope's Wi-Fi after the user left the viewer.
  */
 fun screenFor(
     network: ScopeNetwork,
-    vpnBlocked: Boolean = false,
+    blocked: BlockCause? = null,
     keepViewer: Boolean = false,
     stillOnScopeWifi: Boolean = false,
     reconnectBlocked: Boolean,
 ): ScreenChoice =
     when (network) {
         is ScopeNetwork.Connected ->
-            if (vpnBlocked) ScreenChoice.Connect(ConnectMessage.VpnBlocking) else ScreenChoice.Viewer
+            when (blocked) {
+                null -> ScreenChoice.Viewer
+                BlockCause.Vpn -> ScreenChoice.Connect(ConnectMessage.VpnBlocking)
+                BlockCause.LocalNetworkPermission -> ScreenChoice.Connect(ConnectMessage.PermissionDenied)
+                BlockCause.Unknown -> ScreenChoice.Connect(ConnectMessage.Blocked)
+            }
         ScopeNetwork.Idle ->
             ScreenChoice.Connect(if (stillOnScopeWifi) ConnectMessage.StillOnScopeWifi else ConnectMessage.Idle)
         ScopeNetwork.Searching ->
@@ -118,11 +127,13 @@ private fun readoutLabelBeforeLoss(
 }
 
 /**
- * Whether a failed session was refused by the system when binding its sockets to the Wi-Fi network (EPERM), which is
- * what a VPN without split tunneling for this app does. Retrying never helps, so this is told apart from other
- * failures. The reason text is the session's `network unavailable: <message>`.
+ * Whether a failed session was refused by the system (EPERM), when binding its sockets to the Wi-Fi network or when
+ * sending. A VPN without split tunneling for this app does that, and so does a missing local network permission; the
+ * text doesn't say which ([ScopeConnection.blockCause] does). Retrying never helps, so this is told apart from other
+ * failures.
+ * The reason text is the session's `network unavailable: <message>`.
  */
-fun isVpnBlockFailure(reason: String): Boolean = "EPERM" in reason || "Operation not permitted" in reason
+fun isBlockedFailure(reason: String): Boolean = "EPERM" in reason || "Operation not permitted" in reason
 
 /** The frame rate for the readout, one decimal. Anything that is not a finite number, or is below zero, reads as zero. */
 fun formatFps(framesPerSecond: Double): String {

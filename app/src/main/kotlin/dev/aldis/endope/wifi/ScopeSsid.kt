@@ -48,3 +48,26 @@ internal fun missingSpecifierPermissions(sdkInt: Int, isGranted: (String) -> Boo
     val needed = specifierPermissions(sdkInt)
     return if (isGranted(needed.first())) emptyList() else needed
 }
+
+/**
+ * The runtime permission that traffic to a local address needs on this API level, or null when there is none. From API
+ * 37 Android drops the local traffic of an app that targets 37 and lacks ACCESS_LOCAL_NETWORK: UDP sends fail with
+ * EPERM and nothing is received. Older versions don't know the permission and never grant it, so it must not be asked
+ * for there.
+ */
+// ACCESS_LOCAL_NETWORK is a string constant copied into the app, and it is only returned on API 37 and up.
+@SuppressLint("InlinedApi")
+internal fun localNetworkPermission(sdkInt: Int): String? =
+    if (sdkInt >= 37) Manifest.permission.ACCESS_LOCAL_NETWORK else null
+
+/** True when the app's traffic to the scope is blocked for want of [localNetworkPermission]. */
+internal fun localNetworkDenied(sdkInt: Int, isGranted: (String) -> Boolean): Boolean =
+    localNetworkPermission(sdkInt)?.let { !isGranted(it) } ?: false
+
+/**
+ * The runtime permissions still to ask for before the scope can be used: those for joining its network, unless the
+ * phone has [joined] it already, and the one for talking to it.
+ */
+internal fun missingScopePermissions(sdkInt: Int, joined: Boolean, isGranted: (String) -> Boolean): List<String> =
+    (if (joined) emptyList() else missingSpecifierPermissions(sdkInt, isGranted)) +
+        listOfNotNull(localNetworkPermission(sdkInt)?.takeUnless(isGranted))

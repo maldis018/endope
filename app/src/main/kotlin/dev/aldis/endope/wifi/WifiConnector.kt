@@ -69,9 +69,11 @@ class WifiConnector(context: Context) {
     }
 
     /**
-     * Runtime permissions still needed before [connect] can request a network; empty when none (already on a `Suear-`
-     * network, or already granted). API 33 and up: NEARBY_WIFI_DEVICES. API 29 to 32: ACCESS_FINE_LOCATION, asked
-     * together with ACCESS_COARSE_LOCATION on 31 and 32 as Android requires.
+     * Runtime permissions still needed before [connect] can use the scope; empty when none. To request its network
+     * (not needed when already on a `Suear-` network), API 33 and up: NEARBY_WIFI_DEVICES. API 29 to 32:
+     * ACCESS_FINE_LOCATION, asked together with ACCESS_COARSE_LOCATION on 31 and 32 as Android requires. To talk to
+     * the scope on any network, API 37 and up: ACCESS_LOCAL_NETWORK, which Android grants without another prompt when
+     * nearby devices is already allowed.
      */
     fun missingPermissions(): List<String> = link.missingPermissions()
 
@@ -105,7 +107,8 @@ class WifiConnector(context: Context) {
      * SSID is the one the reply names, or null. Without such a reply it leaves the state as it was and returns false.
      * If the camera answers but holding its network fails, it returns false with the state Idle or
      * Unavailable(PermissionDenied), since any earlier request was already replaced. Already Connected: returns true
-     * without probing. Needs no runtime permission and never throws (apart from cancellation).
+     * without probing. Needs no runtime permission below API 37; from there it returns false without
+     * ACCESS_LOCAL_NETWORK, since the scope can't be reached. Never throws (apart from cancellation).
      *
      * A home router at 192.168.1.1 does not count: only the camera answers this protocol.
      */
@@ -127,8 +130,8 @@ class WifiConnector(context: Context) {
     /**
      * True when the current Wi-Fi network answers [address] as the scope does, within [timeout]; false otherwise. Only
      * asks: the state does not change and nothing is held, unlike [useCurrentWifiIfScope]. For telling the user the
-     * phone is still on the scope's Wi-Fi after they left the viewer. Needs no runtime permission and never throws
-     * (apart from cancellation).
+     * phone is still on the scope's Wi-Fi after they left the viewer. Permissions as for [useCurrentWifiIfScope].
+     * Never throws (apart from cancellation).
      */
     suspend fun currentWifiIsScope(
         address: CameraAddress = CameraAddress(),
@@ -139,15 +142,29 @@ class WifiConnector(context: Context) {
     }
 
     /**
-     * True when the app may not use [network] because a VPN holds its traffic: an always-on VPN without bypass makes
+     * Why the app may not use [network], or null when a socket can be bound to it. A VPN without bypass makes
      * `Network.bindSocket` fail with EPERM, so no socket can reach the scope. Tries a throwaway socket, closed either
-     * way. False also when binding fails for another reason.
+     * way. Null also when binding fails for another reason, and when only sending is refused; a session finds that out,
+     * and [blockCause] then names the cause.
      *
      * @throws java.net.SocketException when the throwaway socket can't be created at all (for example, the process is
      *   out of file descriptors).
      */
-    fun vpnBlocks(network: Network): Boolean =
-        bindingRefused(network::bindSocket, { (it as? ErrnoException)?.errno }, OsConstants.EPERM)
+    fun blockedBy(network: Network): BlockCause? =
+        if (bindingRefused(network::bindSocket, { (it as? ErrnoException)?.errno }, OsConstants.EPERM)) {
+            blockCause()
+        } else {
+            null
+        }
+
+    /** The cause of a refusal (EPERM) seen just now, from the app's permissions and whether it is behind a VPN. */
+    fun blockCause(): BlockCause =
+        blockCause(localNetworkDenied(Build.VERSION.SDK_INT, platform::isGranted), vpnActive = isBehindVpn())
+
+    /** True when a VPN carries this app's traffic: its network is then the app's active one. One that excludes the app isn't. */
+    private fun isBehindVpn(): Boolean = connectivity.activeNetwork
+        ?.let(connectivity::getNetworkCapabilities)
+        ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
     /** True while the lost network is being asked for again (see [ScopeNetwork.Lost]); see [ScopeLink.isReconnecting]. */
     val isReconnecting: Boolean get() = link.isReconnecting

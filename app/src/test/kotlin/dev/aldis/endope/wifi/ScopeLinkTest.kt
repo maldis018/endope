@@ -10,6 +10,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration
 
 private const val NEARBY = "android.permission.NEARBY_WIFI_DEVICES"
+private const val LOCAL = "android.permission.ACCESS_LOCAL_NETWORK"
 private const val BSSID = "44:73:07:27:a1:9f"
 private val SCOPE = ScopeAccessPoint("Suear-1b0b", BSSID)
 
@@ -111,7 +112,7 @@ class ScopeLinkTest {
     private val logged = mutableListOf<Throwable>()
     private val link = newLink()
 
-    private fun newLink() = ScopeLink(platform, sdkInt = 36, log = { _, e -> logged += e }) { published += it }
+    private fun newLink(sdkInt: Int = 36) = ScopeLink(platform, sdkInt, log = { _, e -> logged += e }) { published += it }
 
     private fun events() = platform.registered.last().events
 
@@ -158,6 +159,34 @@ class ScopeLinkTest {
 
         assertEquals(LinkState.Unavailable(Reason.PermissionDenied), link.state)
         assertTrue(platform.registered.isEmpty())
+    }
+
+    @Test
+    fun `on API 37 connect needs the local network permission as well`() {
+        val link = newLink(sdkInt = 37)
+        assertEquals(listOf(LOCAL), link.missingPermissions())
+        link.connect()
+        assertEquals(LinkState.Unavailable(Reason.PermissionDenied), link.state)
+        assertTrue(platform.registered.isEmpty())
+
+        platform.granted += LOCAL
+        assertEquals(emptyList(), link.missingPermissions())
+        link.connect()
+        assertEquals(LinkState.Searching, link.state)
+    }
+
+    @Test
+    fun `on API 37 a scope network already joined still needs the local network permission`() {
+        val link = newLink(sdkInt = 37)
+        platform.granted.clear()
+        platform.current = CurrentWifi(Net(7), "\"Suear-1A2B\"")
+        assertEquals(listOf(LOCAL), link.missingPermissions())
+        link.connect()
+        assertEquals(LinkState.Unavailable(Reason.PermissionDenied), link.state)
+
+        platform.granted += LOCAL
+        link.connect()
+        assertEquals(LinkState.Connected(Net(7), "Suear-1A2B"), link.state)
     }
 
     @Test
