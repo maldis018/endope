@@ -1792,4 +1792,71 @@ class ViewerViewModelTest {
 
         assertEquals(checks + 2, connection.scopeChecks, "one at the start, one a recheck later")
     }
+
+    private val wifiOff = ScopeNetwork.Unavailable(ScopeNetwork.Reason.WifiOff)
+
+    @Test
+    fun `Wi-Fi turned off and on shows the Wi-Fi off page, then the viewer reconnecting, not connection lost`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Lost
+        passTime(1.seconds)
+        connection.state.value = wifiOff
+        passTime(10.seconds)
+        assertEquals(ScreenChoice.Connect(ConnectMessage.WifiOff), vm.uiState.value.screen(), "the page that says what to do")
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertEquals(ScreenChoice.Viewer, vm.uiState.value.screen(), "back in the viewer, not the Connect page")
+        assertFalse(vm.uiState.value.connectionLost, "11 seconds into the outage")
+        assertEquals(ConnectionQuality.Reconnecting, vm.uiState.value.quality())
+    }
+
+    @Test
+    fun `the 30 seconds start again when the Wi-Fi comes back, not while the Wi-Fi off page is up`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Lost
+        passTime(1.seconds)
+        connection.state.value = wifiOff
+        passTime(60.seconds)
+        assertFalse(vm.uiState.value.connectionLost, "the page was up, not the viewer")
+
+        connection.state.value = ScopeNetwork.Lost
+        passTime(30.seconds - 1.milliseconds)
+        assertFalse(vm.uiState.value.connectionLost)
+
+        passTime(1.milliseconds)
+        assertTrue(vm.uiState.value.connectionLost)
+    }
+
+    @Test
+    fun `a reconnect that gives up ends the viewer even after the Wi-Fi was off`() = runTest {
+        val vm = streamingViewModel()
+        connection.state.value = ScopeNetwork.Lost
+        connection.state.value = wifiOff
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound)
+        runCurrent()
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertFalse(vm.uiState.value.keepViewer)
+    }
+
+    @Test
+    fun `Wi-Fi off before any viewer was shown does not bring a viewer when it returns`() = runTest {
+        val vm = viewModel()
+        vm.onStart()
+        connection.state.value = wifiOff
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), vm.uiState.value.screen())
+        assertEquals(0, connection.connects, "nothing was shown, so nothing is won back by itself")
+    }
 }
