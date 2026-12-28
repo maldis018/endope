@@ -1,11 +1,12 @@
 package dev.aldis.endope.viewer
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -29,6 +30,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
@@ -39,8 +43,10 @@ import dev.aldis.endope.protocol.Battery
 import dev.aldis.endope.protocol.SessionState
 import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.viewer.chrome.DebugInfo
+import dev.aldis.endope.viewer.chrome.SIDE_RAIL_WIDTH_DP
 import dev.aldis.endope.viewer.chrome.SettingsSheet
 import dev.aldis.endope.viewer.chrome.StatusChip
+import dev.aldis.endope.viewer.chrome.ViewerLayout
 import dev.aldis.endope.viewer.chrome.ViewerTopBar
 import dev.aldis.endope.viewer.chrome.appVersionName
 import dev.aldis.endope.viewer.chrome.connectionQuality
@@ -48,6 +54,7 @@ import dev.aldis.endope.viewer.chrome.isPictureDimmed
 import dev.aldis.endope.viewer.chrome.keepScreenOnFor
 import dev.aldis.endope.viewer.chrome.lowBatteryStep
 import dev.aldis.endope.viewer.chrome.statusChipFor
+import dev.aldis.endope.viewer.chrome.viewerLayoutFor
 import dev.aldis.endope.viewer.picture.ScopePicture
 import dev.aldis.endope.viewer.snapshot.SnapshotControls
 import dev.aldis.endope.viewer.snapshot.SnapshotFlash
@@ -63,6 +70,9 @@ import kotlinx.coroutines.launch
  * bar's button, a chip while the link is being won back (the last picture stays up, dimmed), a one-time low-battery
  * snackbar, the screen held on while streaming, and at the bottom the shutter (see [SnapshotViewModel]) with the
  * thumbnail of the last picture and the auto-rotate toggle.
+ *
+ * In an area wide enough to leave room beside the picture ([viewerLayoutFor] returns [ViewerLayout.SideRails]) the bar
+ * becomes a column on the left and the shutter controls a column on the right, so neither covers the picture.
  *
  * @param onSettingsChange applies a change to the stored viewer settings, from the sheet, from the auto-rotate toggle
  * and from a long-press calibration (which stores the new upright offset)
@@ -97,7 +107,9 @@ fun ViewerScreen(
     val scope = rememberCoroutineScope()
     val noViewer = stringResource(R.string.snapshot_no_viewer)
 
-    Box(modifier = modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize().background(Color.Black).safeDrawingPadding()) {
+        val layout = viewerLayoutFor(maxWidth.value, maxHeight.value)
+        val rails = layout == ViewerLayout.SideRails
         val frame = state.frame
         if (frame != null) {
             ScopePicture(
@@ -112,7 +124,8 @@ fun ViewerScreen(
         }
         statusChipFor(quality, hasPicture = frame != null)?.let { chip ->
             Surface(
-                modifier = Modifier.align(Alignment.Center),
+                // A live region, so TalkBack says "Reconnecting" when the link drops, without a touch.
+                modifier = Modifier.align(Alignment.Center).semantics { liveRegion = LiveRegionMode.Polite },
                 shape = RoundedCornerShape(50),
                 color = Color.Black.copy(alpha = 0.7f),
                 contentColor = Color.White,
@@ -128,19 +141,17 @@ fun ViewerScreen(
                 )
             }
         }
+        // Stacked: a bar across the top and the shutter row at the bottom. Side rails (landscape): the status column
+        // on the left and the shutter column on the right, over the black beside the picture.
         ViewerTopBar(
             battery = state.battery,
             quality = quality,
             onSettings = { showSettings = true },
-            modifier = Modifier.align(Alignment.TopCenter),
+            modifier = Modifier.align(if (rails) Alignment.CenterStart else Alignment.TopCenter),
+            vertical = rails,
         )
         SnapshotFlash(cameraState.shots)
-        Column(
-            modifier = Modifier.align(Alignment.BottomCenter),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            SnackbarHost(snackbarHost)
-            Text(text = readoutText(state), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
+        val controls = @Composable { modifier: Modifier ->
             SnapshotControls(
                 shutterEnabled = shutterEnabled(hasPicture = frame != null, saving = cameraState.saving),
                 onShutter = {
@@ -154,9 +165,19 @@ fun ViewerScreen(
                 },
                 autoRotate = state.settings.autoRotate,
                 onAutoRotateChange = { on -> onSettingsChange { it.copy(autoRotate = on) } },
-                modifier = Modifier.padding(bottom = 16.dp),
+                modifier = modifier,
+                vertical = rails,
             )
         }
+        Column(
+            modifier = Modifier.align(Alignment.BottomCenter),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            SnackbarHost(snackbarHost)
+            Text(text = readoutText(state), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(8.dp))
+            if (!rails) controls(Modifier.padding(bottom = 16.dp))
+        }
+        if (rails) controls(Modifier.align(Alignment.CenterEnd).width(SIDE_RAIL_WIDTH_DP.dp))
     }
 
     if (showSettings) {

@@ -559,6 +559,8 @@ class EndToEndTests(unittest.TestCase):
         scenario. Returns the exit status, stderr and the parsed dump.
         """
         dump = Path(self.tmp.name) / "cap.sdump"
+        # A dump left by an earlier run in this test would satisfy ``until`` before this run writes anything.
+        dump.unlink(missing_ok=True)
         lines: list[str] = []
         camera.start()
         try:
@@ -757,12 +759,15 @@ class EndToEndTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 2, done.stderr)
                 self.assertIn("-P needs a positive number", done.stderr)
 
-    def dump_has_frames(self, size: int) -> bool:
-        """True once the client has dumped at least ``size`` bytes, so it has handled whole frames."""
+    def dump_complete_frames(self) -> int:
+        """Complete frames in the dump the client is still writing, counting only its whole records."""
+        records: list[sd.Record] = []
         try:
-            return (Path(self.tmp.name) / "cap.sdump").stat().st_size >= size
-        except FileNotFoundError:
-            return False
+            data = (Path(self.tmp.name) / "cap.sdump").read_bytes()
+            records.extend(sd.iter_records(data))
+        except (FileNotFoundError, sd.DumpError):
+            pass  # not created yet, or a record is still being written: count what came before it
+        return len(sd.summarize(records).complete_frames)
 
     def test_stop_signals_end_the_run_with_a_complete_dump(self) -> None:
         """SIGINT, SIGTERM and SIGHUP stop the client cleanly (exit 0) with a dump that parses whole."""
@@ -770,7 +775,7 @@ class EndToEndTests(unittest.TestCase):
             with self.subTest(signal=sig.name):
                 camera = mc.MockCamera(fps=30)
                 code, stderr, records = self.run_client(
-                    camera, lambda _: self.dump_has_frames(40_000), stop_signal=sig
+                    camera, lambda _: self.dump_complete_frames() >= 5, stop_signal=sig
                 )
                 self.assertEqual(code, 0, stderr)
                 self.assertIn("stopped by signal", stderr)

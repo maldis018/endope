@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -29,6 +30,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import dev.aldis.endope.R
 import dev.aldis.endope.settings.ViewerSettings
@@ -54,7 +58,11 @@ fun SettingsSheet(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(stringResource(R.string.settings_title), style = MaterialTheme.typography.titleLarge)
+            Text(
+                stringResource(R.string.settings_title),
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.semantics { heading() },
+            )
             SwitchRow(
                 title = stringResource(R.string.settings_auto_rotate),
                 detail = stringResource(R.string.settings_auto_rotate_detail),
@@ -97,17 +105,25 @@ fun SettingsSheet(
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             DebugSection(debug)
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            Text(stringResource(R.string.settings_about), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.settings_about),
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.semantics { heading() },
+            )
             Text(stringResource(R.string.settings_about_version, debug.version))
         }
     }
 }
+
+/** The smallest touch target Android recommends. */
+private val MIN_TOUCH_TARGET = 48.dp
 
 @Composable
 private fun SwitchRow(title: String, detail: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = MIN_TOUCH_TARGET)
             .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -124,10 +140,16 @@ private fun SwitchRow(title: String, detail: String, checked: Boolean, onChecked
 @Composable
 private fun DebugSection(debug: DebugInfo) {
     var expanded by rememberSaveable { mutableStateOf(false) }
+    val state = stringResource(if (expanded) R.string.settings_debug_expanded else R.string.settings_debug_collapsed)
     Text(
         text = stringResource(R.string.settings_debug),
         style = MaterialTheme.typography.titleMedium,
-        modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded }.padding(vertical = 8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = MIN_TOUCH_TARGET)
+            .clickable(role = Role.Button) { expanded = !expanded }
+            .semantics { stateDescription = state }
+            .padding(vertical = 8.dp),
     )
     if (expanded) {
         Text(stringResource(R.string.settings_debug_fps, formatFps(debug.framesPerSecond)))
