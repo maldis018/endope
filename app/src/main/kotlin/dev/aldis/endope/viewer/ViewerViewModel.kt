@@ -172,6 +172,14 @@ class ViewerViewModel(
     private val frameStaleAfter: Duration = FRAME_STALE_AFTER,
     private val scopeWifiSettle: Duration = SCOPE_WIFI_SETTLE,
     private val scopeWifiRecheck: Duration = SCOPE_WIFI_RECHECK,
+    /**
+     * Set by [leaveViewer] and cleared by a Connect tap. While it is set the app does not take the scope's Wi-Fi by
+     * itself when it comes to the front (screen off and on, or back from another app), because Android does not let an
+     * app leave a network the user joined in settings, so the viewer would otherwise return at once. It is passed in
+     * and lives as long as the process (see [UserLeft]), so it survives this view model; a cold launch starts clear
+     * and may skip to the viewer, as the plan says.
+     */
+    private val userLeft: UserLeft = UserLeft(),
 ) : ViewModel(scope) {
     private val foreground = MutableStateFlow(false)
     private val sessionState = MutableStateFlow<SessionState>(SessionState.Idle)
@@ -179,13 +187,7 @@ class ViewerViewModel(
     private val vpnBlocked = MutableStateFlow(false)
     private val battery = MutableStateFlow<Battery?>(null)
 
-    /**
-     * The user left the viewer with Back and has not tapped Connect since. While it is set the app does not take the
-     * scope's Wi-Fi by itself when it comes to the front (screen off and on, or back from another app), because Android
-     * does not let an app leave a network the user joined in settings, so the viewer would otherwise return at once.
-     * It lives as long as the process: a cold launch starts clear and may skip to the viewer, as the plan says.
-     */
-    private var leftByUser = false
+
 
     /** The phone is on the scope's Wi-Fi after the user left the viewer, so the Connect screen can say so. */
     private val stillOnScopeWifi = MutableStateFlow(false)
@@ -356,7 +358,7 @@ class ViewerViewModel(
     }
 
     private suspend fun connectFromTap(): List<String> {
-        leftByUser = false
+        userLeft.value = false
         scopeWatch?.cancel()
         stillOnScopeWifi.value = false
         if (cameraHostOverride != null) {
@@ -414,7 +416,7 @@ class ViewerViewModel(
         val network = networkView.value.network
         val unconnected = network == ScopeNetwork.Idle || network is ScopeNetwork.Unavailable
         if (unconnected && cameraHostOverride == null) {
-            if (leftByUser) {
+            if (userLeft.value) {
                 // The user chose to leave: only a Connect tap brings the viewer back. Look again whether the phone is
                 // still on the scope's Wi-Fi, since the user may have left it in settings meanwhile.
                 watchStillOnScopeWifi(settle = Duration.ZERO)
@@ -452,11 +454,11 @@ class ViewerViewModel(
      *
      * A network the user joined in Android's settings cannot be left by the app (since Android 10 `WifiManager.disconnect`
      * always fails for apps), so the phone may stay on the scope's Wi-Fi. The app then does not take it again by itself,
-     * not even when it next comes to the front, until Connect is tapped ([leftByUser]); the Connect screen says the
+     * not even when it next comes to the front, until Connect is tapped ([userLeft]); the Connect screen says the
      * phone is still on that Wi-Fi ([ViewerUiState.stillOnScopeWifi]).
      */
     fun leaveViewer() {
-        leftByUser = true
+        userLeft.value = true
         stillOnScopeWifi.value = false
         releaseNetwork()
         if (cameraHostOverride == null) watchStillOnScopeWifi(settle = scopeWifiSettle)
@@ -641,6 +643,7 @@ class ViewerViewModel(
                     activeNetwork = container::activeNetwork,
                     log = { message, error -> Log.w("ViewerViewModel", message, error) },
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + handler),
+                    userLeft = container.userLeft,
                 )
             }
         }

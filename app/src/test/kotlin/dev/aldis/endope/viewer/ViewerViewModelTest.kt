@@ -209,7 +209,7 @@ class ViewerViewModelTest {
     private var activeNetwork: Network? = null
     private val logged = mutableListOf<String>()
 
-    private fun TestScope.viewModel() = ViewerViewModel(
+    private fun TestScope.viewModel(userLeft: UserLeft = UserLeft()) = ViewerViewModel(
         connection = connection,
         sessions = sessions,
         pictures = pictures,
@@ -219,6 +219,7 @@ class ViewerViewModelTest {
         scope = backgroundScope,
         networkHold = 60.seconds,
         retryAfterFailure = 3.seconds,
+        userLeft = userLeft,
     )
 
     @Test
@@ -1858,5 +1859,26 @@ class ViewerViewModelTest {
 
         assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), vm.uiState.value.screen())
         assertEquals(0, connection.connects, "nothing was shown, so nothing is won back by itself")
+    }
+
+    @Test
+    fun `the user's Back outlives the view model, as when the activity was finished and the process lived on`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = true
+        val userLeft = UserLeft()
+        val first = viewModel(userLeft)
+        first.onStart()
+        runCurrent()
+        first.leaveViewer()
+        first.onStop(changingConfigurations = false)
+        val probes = connection.probes
+
+        val second = viewModel(userLeft)
+        second.onStart()
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertEquals(probes, connection.probes, "the new view model does not take the scope's Wi-Fi")
+        assertEquals(ScreenChoice.Connect(ConnectMessage.StillOnScopeWifi), second.uiState.value.screen())
+        assertEquals(1, sessions.created.size)
     }
 }

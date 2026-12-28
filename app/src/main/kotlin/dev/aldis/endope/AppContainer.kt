@@ -8,6 +8,7 @@ import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.viewer.ScopeConnection
 import dev.aldis.endope.viewer.ScopeSessionFactory
 import dev.aldis.endope.viewer.SessionFactory
+import dev.aldis.endope.viewer.UserLeft
 import dev.aldis.endope.viewer.WifiScopeConnection
 import dev.aldis.endope.wifi.WifiConnector
 
@@ -23,6 +24,9 @@ class AppContainer(context: Context) {
 
     /** Makes the sessions that talk to the camera over that network. */
     val sessions: SessionFactory = ScopeSessionFactory()
+
+    /** Whether the user left the viewer with Back and has not tapped Connect since; it must outlive the activity. */
+    val userLeft = UserLeft()
 
     /** The viewer's stored settings. One instance: two DataStores on the same file fail. */
     val settings: SettingsStore by lazy { DataStoreSettingsStore(appContext) }

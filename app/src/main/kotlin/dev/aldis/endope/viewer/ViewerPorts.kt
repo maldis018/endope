@@ -17,6 +17,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
+/**
+ * Whether the user left the viewer with Back and has not tapped Connect since. It is held by the app container, not by
+ * the view model, so it lasts as long as the process: on Android 10 and 11 Back on the Connect screen finishes the
+ * activity and clears its view model while the process lives on, and the choice must still stand when the app opens
+ * again.
+ */
+class UserLeft {
+    @Volatile
+    var value: Boolean = false
+}
+
 // The view model talks to the framework only through these small interfaces, so its lifecycle and retry rules run
 // in JVM tests with fakes. The classes after them are the thin production implementations.
 
