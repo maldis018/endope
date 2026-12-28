@@ -72,6 +72,12 @@ internal val SCOPE_WIFI_SETTLE = 1500.milliseconds
 /** How often the Connect screen asks again while it says the phone is still on the scope's Wi-Fi, so the notice clears by itself. */
 internal val SCOPE_WIFI_RECHECK = 3.seconds
 
+/**
+ * How many answers in a row must say the phone is not on the scope's Wi-Fi before the notice is dropped. The check is
+ * one short UDP probe, so a single miss (weak signal, a stalled scope) says little.
+ */
+internal const val SCOPE_WIFI_MISSES_TO_CLEAR = 2
+
 /** How long to wait before starting a session again after it failed for a reason other than a VPN. */
 private val RETRY_AFTER_FAILURE = 3.seconds
 
@@ -470,19 +476,25 @@ class ViewerViewModel(
 
     /**
      * Keeps [stillOnScopeWifi] true to the phone's Wi-Fi while the Connect screen is up after the user left: waits
-     * [settle], asks whether the current Wi-Fi answers as the scope (without joining it), and while it does asks again
-     * every [scopeWifiRecheck], so a network that was only being torn down, or that the user leaves in settings, clears
-     * the notice by itself. It ends at the first "no", when Connect is tapped, and when the app leaves the screen
-     * (the next start asks again).
+     * [settle], asks whether the current Wi-Fi answers as the scope (without joining it), and keeps asking every
+     * [scopeWifiRecheck], so a network that was only being torn down, or that the user leaves in settings, clears the
+     * notice by itself. One missed answer changes nothing: it takes [SCOPE_WIFI_MISSES_TO_CLEAR] in a row to drop the
+     * notice, or to decide it should never have shown. It ends then, when Connect is tapped, and when the app leaves
+     * the screen (the next start asks again).
      */
     private fun watchStillOnScopeWifi(settle: Duration) {
         scopeWatch?.cancel()
         scopeWatch = scope.launch {
             delay(settle)
+            var misses = 0
             while (true) {
-                val on = isOnScopeWifi()
-                stillOnScopeWifi.value = on
-                if (!on) break
+                if (isOnScopeWifi()) {
+                    misses = 0
+                    stillOnScopeWifi.value = true
+                } else if (++misses >= SCOPE_WIFI_MISSES_TO_CLEAR) {
+                    stillOnScopeWifi.value = false
+                    break
+                }
                 delay(scopeWifiRecheck)
             }
         }

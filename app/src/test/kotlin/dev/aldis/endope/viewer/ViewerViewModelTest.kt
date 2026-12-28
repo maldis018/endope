@@ -1671,7 +1671,7 @@ class ViewerViewModelTest {
         connection.scopeOnCurrentWifi = false
         vm.onStop(changingConfigurations = false)
         vm.onStart()
-        runCurrent()
+        passTime(SCOPE_WIFI_RECHECK)
 
         assertFalse(vm.uiState.value.stillOnScopeWifi)
         assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
@@ -1727,7 +1727,7 @@ class ViewerViewModelTest {
         passTime(10.seconds)
 
         assertFalse(vm.uiState.value.stillOnScopeWifi)
-        assertEquals(1, connection.scopeChecks, "a no ends the asking")
+        assertEquals(2, connection.scopeChecks, "two noes in a row end the asking")
     }
 
     @Test
@@ -1740,9 +1740,44 @@ class ViewerViewModelTest {
 
         connection.scopeOnCurrentWifi = false
         passTime(SCOPE_WIFI_RECHECK)
+        assertTrue(vm.uiState.value.stillOnScopeWifi, "one miss does not clear it")
+        passTime(SCOPE_WIFI_RECHECK)
 
         assertFalse(vm.uiState.value.stillOnScopeWifi)
         assertEquals(ScreenChoice.Connect(ConnectMessage.Idle), vm.uiState.value.screen())
+    }
+
+    @Test
+    fun `a miss between answers that say yes does not clear the notice, and the count starts again`() = runTest {
+        val vm = leftWhileOnSettingsWifi()
+
+        connection.scopeOnCurrentWifi = false
+        passTime(SCOPE_WIFI_RECHECK)
+        connection.scopeOnCurrentWifi = true
+        passTime(SCOPE_WIFI_RECHECK)
+        connection.scopeOnCurrentWifi = false
+        passTime(SCOPE_WIFI_RECHECK)
+        assertTrue(vm.uiState.value.stillOnScopeWifi, "two misses, but not in a row")
+
+        passTime(SCOPE_WIFI_RECHECK)
+        assertFalse(vm.uiState.value.stillOnScopeWifi)
+    }
+
+    @Test
+    fun `a first answer that misses does not hide the notice for good`() = runTest {
+        connection.releaseGoesIdle = true
+        connection.scopeOnCurrentWifi = false
+        val vm = viewModel()
+        connection.state.value = SCOPE_WIFI
+        vm.onStart()
+        runCurrent()
+        vm.leaveViewer()
+        passTime(SCOPE_WIFI_SETTLE + 100.milliseconds)
+
+        connection.scopeOnCurrentWifi = true
+        passTime(SCOPE_WIFI_RECHECK)
+
+        assertTrue(vm.uiState.value.stillOnScopeWifi)
     }
 
     @Test
@@ -1770,7 +1805,7 @@ class ViewerViewModelTest {
 
         assertFalse(vm.uiState.value.stillOnScopeWifi)
         assertTrue("Looking for the scope on the current Wi-Fi failed" in logged, "$logged")
-        assertEquals(1, connection.scopeChecks)
+        assertEquals(2, connection.scopeChecks)
     }
 
     @Test
