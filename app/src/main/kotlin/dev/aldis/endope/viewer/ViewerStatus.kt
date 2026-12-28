@@ -14,6 +14,9 @@ enum class ConnectMessage(val busy: Boolean = false) {
     WifiOff,
     PermissionDenied,
     Lost,
+
+    /** The lost network is being asked for again by the app itself, as when Wi-Fi came back; nothing to do but wait. */
+    Reconnecting(busy = true),
     VpnBlocking,
 
     /** The user left the viewer, but the phone is still on the scope's Wi-Fi, which only Android's settings can leave. */
@@ -32,13 +35,16 @@ sealed interface ScreenChoice {
  *
  * A VPN that blocks the sockets ([vpnBlocked]) keeps the Connect screen up even on a connected network. While the
  * viewer is up ([keepViewer]) a search or a lost network keeps it in front, since the app is reconnecting by itself.
- * With nothing requested, [stillOnScopeWifi] says the phone is on the scope's Wi-Fi after the user left the viewer.
+ * A lost network the app is asking for again by itself, with no viewer to keep up (Wi-Fi was off and came back), says
+ * it is reconnecting; [reconnectBlocked] means it cannot, so it says the connection is lost. With nothing requested,
+ * [stillOnScopeWifi] says the phone is on the scope's Wi-Fi after the user left the viewer.
  */
 fun screenFor(
     network: ScopeNetwork,
     vpnBlocked: Boolean = false,
     keepViewer: Boolean = false,
     stillOnScopeWifi: Boolean = false,
+    reconnectBlocked: Boolean = false,
 ): ScreenChoice =
     when (network) {
         is ScopeNetwork.Connected ->
@@ -47,7 +53,12 @@ fun screenFor(
             ScreenChoice.Connect(if (stillOnScopeWifi) ConnectMessage.StillOnScopeWifi else ConnectMessage.Idle)
         ScopeNetwork.Searching ->
             if (keepViewer) ScreenChoice.Viewer else ScreenChoice.Connect(ConnectMessage.Searching)
-        ScopeNetwork.Lost -> if (keepViewer) ScreenChoice.Viewer else ScreenChoice.Connect(ConnectMessage.Lost)
+        ScopeNetwork.Lost -> when {
+            keepViewer -> ScreenChoice.Viewer
+            // Not asking again by itself (a permission is missing, or a VPN is in the way): the user has to act.
+            reconnectBlocked -> ScreenChoice.Connect(ConnectMessage.Lost)
+            else -> ScreenChoice.Connect(ConnectMessage.Reconnecting)
+        }
         is ScopeNetwork.Unavailable -> ScreenChoice.Connect(
             when (network.reason) {
                 ScopeNetwork.Reason.PermissionDenied -> ConnectMessage.PermissionDenied

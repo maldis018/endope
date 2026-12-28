@@ -94,6 +94,8 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * a reconnecting session.
  * @property stillOnScopeWifi the user left the viewer with Back, yet the phone is on the scope's Wi-Fi (joined in Android's
  * settings, which an app cannot leave); the Connect screen says so.
+ * @property reconnectBlocked a lost network is not being asked for again by the app itself: a VPN is in the way, the
+ * request needs a permission the user was never asked for, or the user left the viewer.
  * @property keepViewer the viewer was showing and the network is being won back, so it stays in front.
  * @property battery the scope's last battery status in this session, or null before the first.
  * @property accel the accelerometer sample of the frame shown, or null when that frame carried none.
@@ -110,6 +112,7 @@ data class ViewerUiState(
     val connectionLost: Boolean = false,
     val frameStale: Boolean = false,
     val stillOnScopeWifi: Boolean = false,
+    val reconnectBlocked: Boolean = false,
     val keepViewer: Boolean = false,
     val battery: Battery? = null,
     val accel: Accel? = null,
@@ -297,6 +300,7 @@ class ViewerViewModel(
             connectionLost = lost,
             frameStale = stale,
             stillOnScopeWifi = stillOnScope,
+            reconnectBlocked = vpn || declined || userLeft.value,
             keepViewer = view.viewerShown && !vpn && !declined,
             battery = battery,
             accel = picture.accel,

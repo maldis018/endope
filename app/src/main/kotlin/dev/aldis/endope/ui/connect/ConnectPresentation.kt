@@ -53,6 +53,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.WifiOff -> R.string.connect_status_wifi_off
         ConnectMessage.PermissionDenied -> R.string.connect_status_permission_denied
         ConnectMessage.Lost -> R.string.connect_status_lost
+        ConnectMessage.Reconnecting -> R.string.connect_status_reconnecting
         ConnectMessage.VpnBlocking -> R.string.connect_status_vpn
         ConnectMessage.StillOnScopeWifi -> R.string.connect_status_on_scope_wifi
     },
@@ -64,11 +65,16 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.WifiOff -> R.string.connect_detail_wifi_off
         ConnectMessage.PermissionDenied -> R.string.connect_detail_permission_denied
         ConnectMessage.Lost -> R.string.connect_detail_lost
+        ConnectMessage.Reconnecting -> R.string.connect_detail_reconnecting
         ConnectMessage.VpnBlocking -> R.string.connect_detail_vpn
         ConnectMessage.StillOnScopeWifi -> R.string.connect_detail_on_scope_wifi
     },
     action = when (message) {
-        ConnectMessage.Idle, ConnectMessage.Searching, ConnectMessage.StillOnScopeWifi -> ConnectAction.Connect
+        ConnectMessage.Idle,
+        ConnectMessage.Searching,
+        ConnectMessage.Reconnecting,
+        ConnectMessage.StillOnScopeWifi,
+        -> ConnectAction.Connect
         ConnectMessage.NotFound,
         ConnectMessage.Declined,
         ConnectMessage.WifiOff,
@@ -87,6 +93,7 @@ fun connectPresentation(message: ConnectMessage): ConnectPresentation = ConnectP
         ConnectMessage.NotFound,
         ConnectMessage.Declined,
         ConnectMessage.Lost,
+        ConnectMessage.Reconnecting,
         -> null
     },
 )

@@ -614,6 +614,62 @@ class ScopeLinkTest {
         assertEquals(LinkState.Connected(Net(2), null), link.state)
     }
 
+    /** A link whose listener calls connect() the moment Lost is published, as the view model does on the main thread. */
+    private fun linkThatReconnectsOnLost(): ScopeLink<Net> {
+        platform.stored = KnownScope(SCOPE, approved = true, confirmed = true)
+        lateinit var reentrant: ScopeLink<Net>
+        reentrant = ScopeLink(platform, sdkInt = 36) { if (it == LinkState.Lost) reentrant.connect() }
+        reentrant.connect()
+        platform.live.single().events.onAvailable(Net(1))
+        return reentrant
+    }
+
+    @Test
+    fun `a listener that calls connect when Lost is published finds the reconnect live and leaves it alone`() {
+        val reentrant = linkThatReconnectsOnLost()
+
+        platform.live.single().events.onLost(Net(1))
+
+        assertEquals(LinkState.Lost, reentrant.state)
+        assertEquals(1, platform.live.size, "one request, not a second one beside the reconnect")
+        assertEquals(1, platform.timers.count { !it.cancelled }, "and its re-arm is scheduled")
+    }
+
+    @Test
+    fun `a listener that calls connect when Wi-Fi comes back finds the reconnect live and leaves it alone`() {
+        val reentrant = linkThatReconnectsOnLost()
+        platform.live.single().events.onLost(Net(1))
+        platform.live.single().events.onWifiDisabled()
+        assertEquals(LinkState.Unavailable(Reason.WifiOff), reentrant.state)
+
+        platform.live.single().events.onWifiEnabled()
+
+        assertEquals(LinkState.Lost, reentrant.state)
+        assertEquals(1, platform.live.size)
+        assertEquals(1, platform.timers.count { !it.cancelled })
+    }
+
+    @Test
+    fun `a network that turns up while the reconnect registers is not overwritten by Lost`() {
+        connectThroughDialog()
+        platform.onRegister = { it.onAvailable(Net(2)) }
+
+        events().onLost(Net(1))
+
+        assertEquals(LinkState.Connected(Net(2), null), link.state)
+    }
+
+    @Test
+    fun `Wi-Fi back on with a network that turns up while the reconnect registers is not overwritten by Lost`() {
+        val reconnect = loseConnectedScope()
+        reconnect.events.onWifiDisabled()
+        platform.onRegister = { it.onAvailable(Net(2)) }
+
+        reconnect.events.onWifiEnabled()
+
+        assertEquals(LinkState.Connected(Net(2), null), link.state)
+    }
+
     @Test
     fun `the Wi-Fi state reported right after registering does not start the reconnect over`() {
         val reconnect = loseConnectedScope()

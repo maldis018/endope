@@ -337,8 +337,10 @@ internal class ScopeLink<N : Any>(
         override fun onLost(network: N) = whenLive {
             val current = state
             if (current is LinkState.Connected && current.network == network) {
-                state = LinkState.Lost
+                // The reconnect is live before Lost is published: a listener that reacts to Lost at once by calling
+                // connect() then finds it and leaves it alone, instead of starting a second request in its place.
                 reconnect()
+                if (state == current) state = LinkState.Lost
             }
         }
 
@@ -361,8 +363,9 @@ internal class ScopeLink<N : Any>(
             if (reconnecting && state == WIFI_OFF) {
                 // Cancelled first, so a reconnect skipped for a missing permission leaves connect() free to start over.
                 cancelAttempt()
-                state = LinkState.Lost
+                // Live before Lost is published, as in onLost.
                 reconnect()
+                if (state == WIFI_OFF) state = LinkState.Lost
             }
         }
 

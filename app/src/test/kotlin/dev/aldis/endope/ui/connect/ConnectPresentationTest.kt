@@ -13,6 +13,7 @@ class ConnectPresentationTest {
     fun `the first visit and a search in flight say Connect`() {
         assertEquals(ConnectAction.Connect, connectPresentation(ConnectMessage.Idle).action)
         assertEquals(ConnectAction.Connect, connectPresentation(ConnectMessage.Searching).action)
+        assertEquals(ConnectAction.Connect, connectPresentation(ConnectMessage.Reconnecting).action)
     }
 
     @Test
@@ -39,7 +40,8 @@ class ConnectPresentationTest {
     @Test
     fun `the button is disabled exactly while a request is in flight`() {
         assertFalse(connectPresentation(ConnectMessage.Searching).actionEnabled)
-        ConnectMessage.entries.filter { it != ConnectMessage.Searching }.forEach {
+        assertFalse(connectPresentation(ConnectMessage.Reconnecting).actionEnabled)
+        ConnectMessage.entries.filter { !it.busy }.forEach {
             assertTrue(connectPresentation(it).actionEnabled, "$it")
         }
     }
@@ -70,6 +72,8 @@ class ConnectPresentationTest {
                 (R.string.connect_status_permission_denied to R.string.connect_detail_permission_denied),
             ConnectMessage.Lost to (R.string.connect_status_lost to R.string.connect_detail_lost),
             ConnectMessage.VpnBlocking to (R.string.connect_status_vpn to R.string.connect_detail_vpn),
+            ConnectMessage.Reconnecting to
+                (R.string.connect_status_reconnecting to R.string.connect_detail_reconnecting),
             ConnectMessage.StillOnScopeWifi to
                 (R.string.connect_status_on_scope_wifi to R.string.connect_detail_on_scope_wifi),
         )

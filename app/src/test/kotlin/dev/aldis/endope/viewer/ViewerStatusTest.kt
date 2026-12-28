@@ -29,7 +29,7 @@ class ViewerStatusTest {
         val expected = mapOf(
             ScopeNetwork.Idle to ConnectMessage.Idle,
             ScopeNetwork.Searching to ConnectMessage.Searching,
-            ScopeNetwork.Lost to ConnectMessage.Lost,
+            ScopeNetwork.Lost to ConnectMessage.Reconnecting,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.PermissionDenied) to ConnectMessage.PermissionDenied,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound) to ConnectMessage.NotFound,
             ScopeNetwork.Unavailable(ScopeNetwork.Reason.Declined) to ConnectMessage.Declined,
@@ -38,6 +38,17 @@ class ViewerStatusTest {
         expected.forEach { (network, message) ->
             assertEquals(ScreenChoice.Connect(message), screenFor(network), "$network")
         }
+    }
+
+    @Test
+    fun `a lost network the app asks for again by itself says reconnecting, and connection lost only when it cannot`() {
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screenFor(ScopeNetwork.Lost))
+        assertEquals(
+            ScreenChoice.Connect(ConnectMessage.Lost),
+            screenFor(ScopeNetwork.Lost, reconnectBlocked = true),
+            "a missing permission or a VPN: nothing is being retried",
+        )
+        assertEquals(ScreenChoice.Viewer, screenFor(ScopeNetwork.Lost, keepViewer = true, reconnectBlocked = true))
     }
 
     @Test
@@ -51,7 +62,7 @@ class ViewerStatusTest {
     @Test
     fun `only the search in flight blocks the Connect button`() {
         val busy = ConnectMessage.entries.filter { it.busy }
-        assertEquals(listOf(ConnectMessage.Searching), busy)
+        assertEquals(listOf(ConnectMessage.Searching, ConnectMessage.Reconnecting), busy)
     }
 
     @Test
@@ -112,7 +123,7 @@ class ViewerStatusTest {
     fun `a search or a lost network keeps the viewer in front only while it was showing`() {
         assertEquals(ScreenChoice.Viewer, screenFor(ScopeNetwork.Lost, keepViewer = true))
         assertEquals(ScreenChoice.Viewer, screenFor(ScopeNetwork.Searching, keepViewer = true))
-        assertEquals(ScreenChoice.Connect(ConnectMessage.Lost), screenFor(ScopeNetwork.Lost, keepViewer = false))
+        assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), screenFor(ScopeNetwork.Lost, keepViewer = false))
         assertEquals(ScreenChoice.Connect(ConnectMessage.Searching), screenFor(ScopeNetwork.Searching))
         val failed = ScopeNetwork.Unavailable(ScopeNetwork.Reason.NotFound)
         assertEquals(ScreenChoice.Connect(ConnectMessage.NotFound), screenFor(failed, keepViewer = true))

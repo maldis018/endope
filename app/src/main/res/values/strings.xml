@@ -20,6 +20,8 @@
     <string name="connect_detail_permission_denied">Endope needs it to find the scope\'s Wi-Fi. Allow it, then try again.</string>
     <string name="connect_status_lost">Connection lost</string>
     <string name="connect_detail_lost">Check that the scope is still on and close by, then try again.</string>
+    <string name="connect_status_reconnecting">Reconnecting to the scope</string>
+    <string name="connect_detail_reconnecting">Looking for your scope again. Keep it on and close by.</string>
     <string name="connect_status_vpn">A VPN is in the way</string>
     <string name="connect_detail_vpn">Turn off the VPN, or exclude Endope from it, then try again.</string>
     <string name="connect_status_on_scope_wifi">Still on the scope\'s Wi-Fi</string>
