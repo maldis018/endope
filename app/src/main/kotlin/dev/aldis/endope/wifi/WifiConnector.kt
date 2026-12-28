@@ -85,7 +85,7 @@ class WifiConnector(context: Context) {
      * Once the camera has named its access point on a connection (devinfo carries the SSID and BSSID), that pair is
      * remembered across restarts and asked for by exact SSID and BSSID instead. Android connects to it without a
      * dialog when the user approved that access point for this app before; a pair learned from a network joined in
-     * Settings shows a one-network dialog the first time. That request gives up after 20 s (Unavailable(NotFound)):
+     * Settings shows a one-network dialog the first time. That request gives up after 35 s (Unavailable(NotFound)):
      * a pair that has connected this way before is kept and the next connect() uses the dialog once; one that never
      * has is forgotten. When a Connected network is lost and its pair was approved, it is asked for again the same way
      * at once, so the state goes from Lost back to Connected on its own when the scope returns. While that reconnect
