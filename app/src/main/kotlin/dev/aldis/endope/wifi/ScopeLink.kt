@@ -186,11 +186,15 @@ internal class ScopeLink<N : Any>(
 
     /**
      * An explicit retry, such as the user's tap on Try again while the lost network is being asked for: registers the
-     * request afresh at once, through the same path as the re-arm timer, instead of waiting for it. Does nothing unless
-     * [isReconnecting] and the state is Lost; the automatic connect() on a loss stays a no-op.
+     * request afresh at once instead of waiting for the re-arm timer, with a full budget of [MAX_REARMS] re-arms, so
+     * taps never use up the budget the timer needs to keep trying. The give-up clock starts over with it, as it does
+     * when Wi-Fi comes back. A request that cannot be registered gives up with Unavailable(NotFound), as a failed
+     * re-arm does. Does nothing unless [isReconnecting] and the state is Lost; the automatic connect() on a loss
+     * stays a no-op.
      */
     fun retryNow(): Unit = synchronized(lock) {
-        if (state == LinkState.Lost) attempt?.takeIf { it.reconnecting }?.onRearmDue()
+        if (state != LinkState.Lost || !isReconnecting) return
+        if (!reconnect()) state = LinkState.Unavailable(ScopeNetwork.Reason.NotFound)
     }
 
     /**

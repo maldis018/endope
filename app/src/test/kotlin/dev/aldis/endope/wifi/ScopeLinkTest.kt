@@ -751,6 +751,44 @@ class ScopeLinkTest {
     }
 
     @Test
+    fun `tapping more often than there are re-arms keeps a live request`() {
+        loseConnectedScope()
+
+        repeat(MAX_REARMS + 5) { link.retryNow() }
+
+        assertEquals(LinkState.Lost, link.state)
+        assertEquals(1, platform.live.size)
+        assertTrue(link.isReconnecting)
+    }
+
+    @Test
+    fun `a tap with the re-arm budget used up gets a fresh budget instead of giving up`() {
+        loseConnectedScope()
+        repeat(MAX_REARMS) { platform.timers.single { !it.cancelled }.fire() }
+        assertEquals(LinkState.Lost, link.state, "the last re-arm is still to come")
+
+        link.retryNow()
+
+        assertEquals(LinkState.Lost, link.state)
+        repeat(MAX_REARMS) { platform.timers.single { !it.cancelled }.fire() }
+        assertEquals(LinkState.Lost, link.state, "a whole new budget of re-arms")
+        assertEquals(1, platform.live.size)
+        platform.timers.single { !it.cancelled }.fire()
+        assertEquals(LinkState.Unavailable(Reason.NotFound), link.state, "and the give-up still comes after it")
+    }
+
+    @Test
+    fun `a tap whose request cannot be registered gives up`() {
+        loseConnectedScope()
+        platform.failNextRequest = IllegalStateException("too many requests")
+
+        link.retryNow()
+
+        assertEquals(LinkState.Unavailable(Reason.NotFound), link.state)
+        assertFalse(link.isReconnecting)
+    }
+
+    @Test
     fun `retrying now does nothing unless a lost network is being asked for`() {
         connectThroughDialog()
         val registered = platform.registered.size
