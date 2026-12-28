@@ -94,12 +94,12 @@ private val RETRY_AFTER_FAILURE = 3.seconds
  * @property frame the newest decoded picture, or null before the first one of this run.
  * @property framesPerSecond complete frames per second the session received over the last two seconds.
  * @property decodeFailures frames that arrived but did not decode and were skipped.
- * @property blocked why the system refuses the app's traffic to the scope (a VPN, a missing permission), or null when
- * it doesn't.
+ * @property blocked why the system refuses the app's traffic to the scope, or null when it doesn't. Any cause, known or
+ * not, stops the retries until the user acts.
  * @property connectionLost the viewer has been kept up without the link streaming for [CONNECTION_LOST_AFTER]:
  * the network lost, searched for or rejoined, the session not yet started, connecting, reconnecting or failed, or a
  * streaming session whose picture went [frameStale], all counted as one outage from its first moment. It is not set
- * while the app is off screen, a VPN or missing permission has the Connect screen up, or the Wi-Fi off page is up
+ * while the app is off screen, a block or a missing permission has the Connect screen up, or the Wi-Fi off page is up
  * (the wait starts again when Wi-Fi returns). The app still keeps trying, and frames returning clear it at once.
  * @property frameStale the picture shown is older than [FRAME_STALE_AFTER], whatever the session still says. False
  * while there is no picture yet. The status (dot, battery, chip, readout) and the shutter follow it as they follow
@@ -168,7 +168,8 @@ private data class Picture(
  *
  * The session runs while the app is in the foreground and the scope's network is up: [onStart] and [onStop] flip the
  * foreground flag and the session follows, stopping with its sockets closed before the next one starts. A session
- * that fails is started again after a pause, except when the system blocks it (a VPN), which waits for the user.
+ * that fails is started again after a pause, except when the system blocks it (any [BlockCause]),
+ * which waits for the user.
  *
  * The scope's LED follows [ViewerSettings.lightOn]: sent each time the session starts streaming, then on each change.
  * [updateSettings] goes through [settingsStore], and the UI state shows what the store holds.
@@ -229,7 +230,10 @@ class ViewerViewModel(
     /** The lost network cannot be asked for without the user (a permission is missing), so the viewer steps aside. */
     private val reconnectDeclined = MutableStateFlow(false)
 
-    /** True from a Connect tap until its probe and request have been issued; a second tap meanwhile is ignored. */
+    /**
+     * True from a Connect tap, or from the answer to the permission prompt it led to, until the probe and request have
+     * been issued; a second tap or answer meanwhile is ignored.
+     */
     private var tapInFlight = false
 
     /** Bumped by Try again on a network that is already up, so the session starts over on it. */
@@ -274,7 +278,7 @@ class ViewerViewModel(
      * every state in between (a lost or
      * searching network, a rejoined network whose session has not started yet, a session that is connecting,
      * reconnecting or failed), until frames return. Only a real end of the wait clears it: streaming again, the viewer
-     * being left (the network going idle or unavailable), the app leaving the screen, or a VPN or missing permission
+     * being left (the network going idle or unavailable), the app leaving the screen, or a block or missing permission
      * taking the viewer's place with the Connect screen. The next outage then starts a fresh wait.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -354,7 +358,7 @@ class ViewerViewModel(
                 .collectLatest { network -> if (network != null) runSessionSafely(network) }
         }
         // A network lost while the viewer is in front is asked for again, without waiting for a tap, unless the
-        // system blocks the app (a VPN) or the request needs a permission the user was never asked for (the probe needs
+        // system blocks the app (any BlockCause) or the request needs a permission the user was never asked for (the probe needs
         // none below API 37, so the app can get this far without it).
         scope.launch {
             combine(networkView, foreground, blocked) { view, foreground, blocked ->
@@ -374,7 +378,8 @@ class ViewerViewModel(
     /**
      * The Connect button. Returns the permissions to ask the user for before the connector can request the network
      * (then call [onPermissionsAnswered]), or an empty list when nothing is left to ask: the phone was already on the
-     * scope's Wi-Fi, a request was started, or this is a retry on a network that is up.
+     * scope's Wi-Fi, a request was started, or this is a retry on a network that is up. A retry there still returns the
+     * permissions when a missing one is what blocks the session.
      */
     suspend fun onConnectTapped(): List<String> {
         if (tapInFlight) return emptyList()
@@ -391,15 +396,19 @@ class ViewerViewModel(
         userLeft.value = false
         scopeWatch?.cancel()
         stillOnScopeWifi.value = false
+        val connected = networkView.value.network is ScopeNetwork.Connected
+        if (connected && blocked.value == BlockCause.LocalNetworkPermission) {
+            // In practice only with the mock camera, which skips the connector and its permission check.
+            val missing = connection.missingPermissions()
+            if (missing.isNotEmpty()) return missing
+        }
         if (cameraHostOverride != null) {
             connectToMockCamera()
+            // The same network again changes nothing by itself, so a blocked session would never start over.
+            if (connected && blocked.value != null) retry()
             return emptyList()
         }
-        if (networkView.value.network is ScopeNetwork.Connected) {
-            if (blocked.value == BlockCause.LocalNetworkPermission) {
-                val missing = connection.missingPermissions()
-                if (missing.isNotEmpty()) return missing
-            }
+        if (connected) {
             retry()
             return emptyList()
         }

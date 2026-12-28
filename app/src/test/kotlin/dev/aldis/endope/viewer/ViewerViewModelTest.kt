@@ -570,6 +570,49 @@ class ViewerViewModelTest {
     }
 
     @Test
+    fun `with a mock camera host Try again asks for the permission that blocks it, and the answer starts the session`() =
+        runTest {
+            val vm = viewModel()
+            vm.cameraHostOverride = "10.0.2.2"
+            activeNetwork = FakeNetwork(7)
+            connection.permissions = listOf("android.permission.ACCESS_LOCAL_NETWORK")
+            connection.sessionBlock = BlockCause.LocalNetworkPermission
+            vm.onStart()
+            assertEquals(emptyList(), vm.onConnectTapped())
+            runCurrent()
+            sessions.created[0].state.value = SessionState.Failed("network unavailable: sendto failed: EPERM")
+            runCurrent()
+
+            assertEquals(connection.permissions, vm.onConnectTapped())
+            connection.permissions = emptyList()
+            vm.onPermissionsAnswered()
+            runCurrent()
+
+            assertNull(vm.uiState.value.blocked)
+            assertEquals(2, sessions.created.size)
+            assertEquals(0, connection.probes, "the real scope is not looked for")
+            assertEquals(0, connection.connects)
+        }
+
+    @Test
+    fun `with a mock camera host Try again starts a blocked session over once nothing is missing`() = runTest {
+        val vm = viewModel()
+        vm.cameraHostOverride = "10.0.2.2"
+        activeNetwork = FakeNetwork(7)
+        connection.bindBlocked = BlockCause.Vpn
+        vm.onStart()
+        vm.onConnectTapped()
+        runCurrent()
+        assertEquals(0, sessions.created.size)
+
+        connection.bindBlocked = null
+        vm.onConnectTapped()
+        runCurrent()
+
+        assertEquals(1, sessions.created.size)
+    }
+
+    @Test
     fun `with a mock camera host and no active network a tap reports Wi-Fi off`() = runTest {
         val vm = viewModel()
         vm.cameraHostOverride = "10.0.2.2"
