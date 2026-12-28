@@ -103,7 +103,8 @@ fun ViewerScreen(
     // The sheet is a dialog with its own back handling, but this one must stay out of its way while it is open.
     BackHandler(enabled = !showSettings, onBack = onLeave)
     val snackbarHost = remember { SnackbarHostState() }
-    LowBatterySnackbar(battery, snackbarHost)
+    // The raw reading, not the one the bar shows: the bar goes unknown during a stall, which must not re-arm the warning.
+    LowBatterySnackbar(state.battery, snackbarHost)
     val camera = viewModel<SnapshotViewModel>(factory = SnapshotViewModel.Factory).camera
     val cameraState by camera.state.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current

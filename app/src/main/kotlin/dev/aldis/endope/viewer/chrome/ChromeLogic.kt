@@ -110,11 +110,14 @@ data class LowBatteryStep(val armed: Boolean, val show: Boolean)
 /**
  * The low-battery rule, called for every battery reading with the [armed] flag it returned last time (true at the start).
  * It shows once when the level reaches 20% or below while not charging, then stays quiet. It arms again when the level
- * is back above 20%, when the scope is charging, and when there is no reading, which is what a new session starts with.
- * So the snackbar comes back after a recovery or after charging has started and stopped, and not before.
+ * is back above 20% or the scope is charging, so the snackbar comes back after a recovery or after charging has started
+ * and stopped, and not before. No reading says nothing, so a stall or a new session after a reconnect (which starts
+ * with no reading) neither shows it nor re-arms it: it is once per connect, because the screen that holds the flag
+ * starts armed on every Connect and every cold start.
  */
 fun lowBatteryStep(armed: Boolean, battery: Battery?): LowBatteryStep {
-    if (battery == null || battery.charging || battery.percent > LOW_BATTERY_PERCENT) {
+    if (battery == null) return LowBatteryStep(armed = armed, show = false)
+    if (battery.charging || battery.percent > LOW_BATTERY_PERCENT) {
         return LowBatteryStep(armed = true, show = false)
     }
     return LowBatteryStep(armed = false, show = armed)

@@ -191,8 +191,9 @@ class LowBatteryRuleTest {
     }
 
     @Test
-    fun `no reading does not trigger it`() {
+    fun `no reading does not trigger it and leaves the flag as it was`() {
         assertEquals(LowBatteryStep(armed = true, show = false), lowBatteryStep(armed = true, null))
+        assertEquals(LowBatteryStep(armed = false, show = false), lowBatteryStep(armed = false, null))
     }
 
     @Test
@@ -231,15 +232,27 @@ class LowBatteryRuleTest {
     }
 
     @Test
-    fun `a new session with no reading yet re-arms it`() {
+    fun `stalls and reconnects, which come with no reading, do not bring it back`() {
         var armed = true
-        val readings = listOf(battery(20), null, battery(20))
+        val readings = listOf(battery(15), null, battery(15), null, null, battery(15), battery(14))
         val shown = readings.map { reading ->
             val step = lowBatteryStep(armed, reading)
             armed = step.armed
             step.show
         }
-        assertEquals(listOf(true, false, true), shown)
+        assertEquals(listOf(true, false, false, false, false, false, false), shown)
+    }
+
+    @Test
+    fun `a recovery after a gap with no reading still brings it back`() {
+        var armed = true
+        val readings = listOf(battery(15), null, battery(30), null, battery(15))
+        val shown = readings.map { reading ->
+            val step = lowBatteryStep(armed, reading)
+            armed = step.armed
+            step.show
+        }
+        assertEquals(listOf(true, false, false, false, true), shown)
     }
 }
 
