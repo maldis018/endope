@@ -45,6 +45,7 @@ fun EndopeApp(viewModel: ViewerViewModel, modifier: Modifier = Modifier) {
             onSettingsChange = viewModel::updateSettings,
             latestJpeg = viewModel::latestJpeg,
             pictureCurrent = viewModel::isPictureCurrent,
+            lowBattery = viewModel.lowBattery,
             onLeave = viewModel::leaveViewer,
         )
     }

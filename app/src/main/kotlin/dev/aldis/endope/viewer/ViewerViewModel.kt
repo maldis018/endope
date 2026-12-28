@@ -15,6 +15,7 @@ import dev.aldis.endope.settings.SettingsStore
 import dev.aldis.endope.settings.ViewerSettings
 import dev.aldis.endope.viewer.chrome.ConnectionQuality
 import dev.aldis.endope.viewer.chrome.connectionQuality
+import dev.aldis.endope.viewer.chrome.lowBatteryStep
 import dev.aldis.endope.wifi.ScopeNetwork
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration
@@ -26,11 +27,13 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +41,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transformLatest
@@ -193,6 +197,19 @@ class ViewerViewModel(
     private val picture = MutableStateFlow(Picture())
     private val vpnBlocked = MutableStateFlow(false)
     private val battery = MutableStateFlow<Battery?>(null)
+
+    /**
+     * Whether the next low reading shows the warning ([lowBatteryStep]). Armed at the start of the process and by each
+     * Connect tap, so the warning comes once per connect: not after a stall, a reconnect or a new session, only after
+     * the level has recovered or the scope has charged. It lives here, not in the screen, which is composed anew
+     * whenever the viewer leaves and returns (Wi-Fi off and on), and it is not saved across process death, so a new
+     * process starts armed.
+     */
+    private var lowBatteryArmed = true
+    private val lowBatteryWarnings = Channel<Int>(Channel.BUFFERED)
+
+    /** The battery percentage each time the low-battery warning is due, from the current session's readings only. */
+    val lowBattery: Flow<Int> = lowBatteryWarnings.receiveAsFlow()
 
 
 
@@ -362,6 +379,7 @@ class ViewerViewModel(
     }
 
     private suspend fun connectFromTap(): List<String> {
+        lowBatteryArmed = true
         userLeft.value = false
         scopeWatch?.cancel()
         stillOnScopeWifi.value = false
@@ -590,7 +608,7 @@ class ViewerViewModel(
                         }
                     }
                 }
-                launch { session.battery.collect { battery.value = it } }
+                launch { session.battery.collect { reading -> battery.value = reading; warnIfLow(reading) } }
                 launch {
                     // The session's frames drop the oldest when this is slow, so a slow decode skips pictures.
                     session.frames.collect { received ->
@@ -613,9 +631,18 @@ class ViewerViewModel(
                     session.stop()
                     sessionState.value = SessionState.Idle
                     picture.update { it.copy(framesPerSecond = 0.0) }
+                    // The scope's last reading says nothing once the session is over, and must not come back with the
+                    // next screen.
+                    battery.value = null
                 }
             }
         }
+    }
+
+    private fun warnIfLow(reading: Battery?) {
+        val step = lowBatteryStep(lowBatteryArmed, reading)
+        lowBatteryArmed = step.armed
+        if (step.show && reading != null) lowBatteryWarnings.trySend(reading.percent)
     }
 
     /**

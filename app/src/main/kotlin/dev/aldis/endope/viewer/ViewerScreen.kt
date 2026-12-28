@@ -55,7 +55,6 @@ import dev.aldis.endope.viewer.chrome.batteryWhileLinked
 import dev.aldis.endope.viewer.chrome.connectionQuality
 import dev.aldis.endope.viewer.chrome.isPictureDimmed
 import dev.aldis.endope.viewer.chrome.keepScreenOnFor
-import dev.aldis.endope.viewer.chrome.lowBatteryStep
 import dev.aldis.endope.viewer.chrome.statusChipFor
 import dev.aldis.endope.viewer.chrome.viewerLayoutFor
 import dev.aldis.endope.viewer.picture.ScopePicture
@@ -65,6 +64,8 @@ import dev.aldis.endope.viewer.snapshot.openSnapshot
 import dev.aldis.endope.viewer.snapshot.shutterEnabled
 import dev.aldis.endope.viewer.snapshot.SnapshotViewModel
 import dev.aldis.endope.wifi.ScopeNetwork
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -82,6 +83,7 @@ import kotlinx.coroutines.launch
  * @param latestJpeg the JPEG of the picture shown, as received, for the shutter; null when there is none
  * @param pictureCurrent whether the picture is current enough to save, read from the live state when the shutter is
  * tapped (see [ViewerViewModel.isPictureCurrent]); the shutter's look comes from the state drawn
+ * @param lowBattery the battery percentage each time the low-battery warning is due; the view model decides when
  * @param onLeave Back with no sheet open: leave the viewer for the Connect screen and give the network back. With the
  * sheet open, Back closes the sheet instead (see [SettingsSheet]).
  */
@@ -92,6 +94,7 @@ fun ViewerScreen(
     onSettingsChange: ((ViewerSettings) -> ViewerSettings) -> Unit = {},
     latestJpeg: () -> ByteArray? = { null },
     pictureCurrent: () -> Boolean = { false },
+    lowBattery: Flow<Int> = emptyFlow(),
     onLeave: () -> Unit = {},
 ) {
     LightSystemBarIcons()
@@ -103,8 +106,7 @@ fun ViewerScreen(
     // The sheet is a dialog with its own back handling, but this one must stay out of its way while it is open.
     BackHandler(enabled = !showSettings, onBack = onLeave)
     val snackbarHost = remember { SnackbarHostState() }
-    // The raw reading, not the one the bar shows: the bar goes unknown during a stall, which must not re-arm the warning.
-    LowBatterySnackbar(state.battery, snackbarHost)
+    LowBatterySnackbar(lowBattery, snackbarHost)
     val camera = viewModel<SnapshotViewModel>(factory = SnapshotViewModel.Factory).camera
     val cameraState by camera.state.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
@@ -227,19 +229,15 @@ fun ViewerScreen(
     }
 }
 
-/**
- * Shows the low-battery snackbar when [lowBatteryStep] says so. The armed flag is saved, so turning the phone, which
- * rebuilds the screen but keeps the session and its battery reading, does not show the snackbar again.
- */
+/** Shows the low-battery snackbar each time the view model says the warning is due (see [ViewerViewModel.lowBattery]). */
 @Composable
-private fun LowBatterySnackbar(battery: Battery?, host: SnackbarHostState) {
-    var armed by rememberSaveable { mutableStateOf(true) }
+private fun LowBatterySnackbar(warnings: Flow<Int>, host: SnackbarHostState) {
     val scope = rememberCoroutineScope()
-    val message = stringResource(R.string.viewer_low_battery, battery?.percent ?: 0)
-    LaunchedEffect(battery) {
-        val step = lowBatteryStep(armed, battery)
-        armed = step.armed
-        if (step.show) scope.launch { host.showSnackbar(message) }
+    val resources = LocalContext.current.resources
+    LaunchedEffect(warnings) {
+        warnings.collect { percent ->
+            scope.launch { host.showSnackbar(resources.getString(R.string.viewer_low_battery, percent)) }
+        }
     }
 }
 

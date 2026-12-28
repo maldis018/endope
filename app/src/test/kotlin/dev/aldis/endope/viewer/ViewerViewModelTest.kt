@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -882,7 +883,7 @@ class ViewerViewModelTest {
     }
 
     @Test
-    fun `the battery reaches the UI state and is gone when the next session starts`() = runTest {
+    fun `the battery reaches the UI state and is gone when its session ends`() = runTest {
         val vm = streamingViewModel()
         assertNull(vm.uiState.value.battery)
 
@@ -892,7 +893,7 @@ class ViewerViewModelTest {
 
         connection.state.value = ScopeNetwork.Lost
         runCurrent()
-        assertEquals(63, vm.uiState.value.battery?.percent, "the last reading stays while reconnecting")
+        assertNull(vm.uiState.value.battery, "a reading from a session that is over is not kept")
 
         connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
         runCurrent()
@@ -1898,6 +1899,95 @@ class ViewerViewModelTest {
 
         assertFalse(vm.uiState.value.reconnectBlocked)
         assertEquals(ScreenChoice.Connect(ConnectMessage.Reconnecting), vm.uiState.value.screen())
+    }
+
+    private fun low(percent: Int, charging: Boolean = false) = Battery(percent, charging, sensorOk = true)
+
+    private fun TestScope.collectWarnings(vm: ViewerViewModel): List<Int> {
+        val warnings = mutableListOf<Int>()
+        backgroundScope.launch { vm.lowBattery.collect { warnings += it } }
+        runCurrent()
+        return warnings
+    }
+
+    @Test
+    fun `the low-battery warning comes once while the scope stays low, in the same session`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+
+        listOf(20, 19, 18).forEach {
+            sessions.created[0].battery.value = low(it)
+            runCurrent()
+        }
+
+        assertEquals(listOf(20), warnings)
+    }
+
+    @Test
+    fun `a reconnect with a new session does not bring the warning back, and the old reading is dropped`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+        sessions.created[0].battery.value = low(15)
+        runCurrent()
+
+        connection.state.value = ScopeNetwork.Lost
+        runCurrent()
+        assertNull(vm.uiState.value.battery, "the old session's reading is not kept")
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(2), "Suear-1234")
+        runCurrent()
+        sessions.created[1].battery.value = low(15)
+        runCurrent()
+
+        assertEquals(listOf(15), warnings)
+    }
+
+    @Test
+    fun `the warning comes back after a Connect tap`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+        sessions.created[0].battery.value = low(15)
+        runCurrent()
+
+        vm.onConnectTapped()
+        runCurrent()
+        sessions.created[1].battery.value = low(15)
+        runCurrent()
+
+        assertEquals(listOf(15, 15), warnings)
+    }
+
+    @Test
+    fun `the warning comes back after the level recovered, and a new view model starts armed`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+
+        listOf(low(15), low(30), low(15)).forEach {
+            sessions.created[0].battery.value = it
+            runCurrent()
+        }
+        assertEquals(listOf(15, 15), warnings)
+
+        val fresh = viewModel()
+        val freshWarnings = collectWarnings(fresh)
+        fresh.onStart()
+        connection.state.value = ScopeNetwork.Connected(FakeNetwork(3), "Suear-1234")
+        runCurrent()
+        sessions.created.last().battery.value = low(10)
+        runCurrent()
+        assertEquals(listOf(10), freshWarnings, "a cold start is a connect")
+    }
+
+    @Test
+    fun `no warning for a charging scope or a reading above the limit`() = runTest {
+        val vm = streamingViewModel()
+        val warnings = collectWarnings(vm)
+
+        listOf(low(10, charging = true), low(21)).forEach {
+            sessions.created[0].battery.value = it
+            runCurrent()
+        }
+
+        assertEquals(emptyList(), warnings)
     }
 }
 

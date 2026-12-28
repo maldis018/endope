@@ -112,8 +112,8 @@ data class LowBatteryStep(val armed: Boolean, val show: Boolean)
  * It shows once when the level reaches 20% or below while not charging, then stays quiet. It arms again when the level
  * is back above 20% or the scope is charging, so the snackbar comes back after a recovery or after charging has started
  * and stopped, and not before. No reading says nothing, so a stall or a new session after a reconnect (which starts
- * with no reading) neither shows it nor re-arms it: it is once per connect, because the screen that holds the flag
- * starts armed on every Connect and every cold start.
+ * with no reading) neither shows it nor re-arms it. The view model keeps the flag and arms it on every Connect tap
+ * and every process start, which makes the warning once per connect.
  */
 fun lowBatteryStep(armed: Boolean, battery: Battery?): LowBatteryStep {
     if (battery == null) return LowBatteryStep(armed = armed, show = false)
